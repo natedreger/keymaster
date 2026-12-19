@@ -7,3 +7,5 @@
 2.Close whatever issues can be closed.
 3.Commit the changes.
 4.Push them.
+- delegate all coding tasks to sonnet 5.5 subagents
+- when i say deploy, run scripts/deploy_to_ha.sh (copies custom_components/keymaster to the Home Assistant share) and report the result

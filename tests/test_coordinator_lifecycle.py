@@ -956,6 +956,68 @@ async def test_homeassistant_stop_flushes_pending_save_data(hass) -> None:
     assert coordinator._pending_save_entry_ids == set()
 
 
+def _shutdown_coordinator(hass, *, loaded: bool = True) -> KeymasterCoordinator:
+    """Create a coordinator holding one in-memory lock for shutdown save tests."""
+    coordinator = KeymasterCoordinator(hass)
+    coordinator.kmlocks["entry_1"] = _make_lock("entry_1", "lock_1")
+    coordinator._initial_data_loaded = loaded
+    coordinator._store.async_save = AsyncMock()
+    coordinator._store.async_remove = AsyncMock()
+    return coordinator
+
+
+async def test_stop_saves_externally_dirty_edit(hass) -> None:
+    """An edit waiting on the debounced refresh is saved when HA stops."""
+    coordinator = _shutdown_coordinator(hass)
+    coordinator._externally_dirty_entry_ids.add("entry_1")
+
+    hass.bus.async_fire("homeassistant_stop")
+    await hass.async_block_till_done()
+
+    coordinator._store.async_save.assert_awaited_once()
+    assert "entry_1" in coordinator._store.async_save.await_args.args[0]
+
+
+async def test_stop_saves_edit_while_refresh_in_progress(hass) -> None:
+    """An edit whose dirty id an in-progress refresh already discarded is saved."""
+    coordinator = _shutdown_coordinator(hass)
+    coordinator.kmlocks["entry_1"].lock_state = "locked"
+    # The refresh discarded the id and is still waiting on lock I/O.
+    coordinator._externally_dirty_entry_ids.discard("entry_1")
+    coordinator._active_refresh_count = 1
+
+    hass.bus.async_fire("homeassistant_stop")
+    await hass.async_block_till_done()
+
+    coordinator._store.async_save.assert_awaited_once()
+    saved = coordinator._store.async_save.await_args.args[0]
+    assert saved["entry_1"]["lock_state"] == "locked"
+
+
+async def test_stop_does_not_save_when_load_never_completed(hass) -> None:
+    """A failed or incomplete load must never overwrite stored data at stop."""
+    coordinator = _shutdown_coordinator(hass, loaded=False)
+    coordinator._externally_dirty_entry_ids.add("entry_1")
+
+    hass.bus.async_fire("homeassistant_stop")
+    await hass.async_block_till_done()
+
+    coordinator._store.async_save.assert_not_awaited()
+
+
+async def test_shutdown_does_not_save_after_data_removed(hass) -> None:
+    """Shutdown after async_remove_data must not recreate the store file."""
+    coordinator = _shutdown_coordinator(hass)
+    coordinator._externally_dirty_entry_ids.add("entry_1")
+    coordinator.async_schedule_save_data(["entry_1"])
+
+    await coordinator.async_remove_data()
+    await coordinator.async_shutdown()
+
+    coordinator._store.async_remove.assert_awaited_once()
+    coordinator._store.async_save.assert_not_awaited()
+
+
 async def test_keymaster_notification_bridge_notifies_only_lock(hass):
     """Test bridge notifies per-lock coordinator listeners but not manager listeners."""
     coordinator = KeymasterCoordinator(hass)

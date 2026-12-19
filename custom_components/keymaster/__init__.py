@@ -52,6 +52,7 @@ from .large_lock_repairs import (
 )
 from .lovelace import KeymasterLovelaceSpec, async_generate_lovelace
 from .migrate import migrate_2to3
+from .panel import async_register_panel, async_remove_panel
 from .resources import async_cleanup_strategy_resource, async_register_strategy_resource
 from .services import async_setup_services
 from .websocket import async_setup as async_websocket_setup
@@ -170,6 +171,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
 
     await async_setup_services(hass)
     await async_register_strategy_resource(hass)
+    await async_register_panel(hass)
 
     start_history(hass, config_entry.entry_id)
     try:
@@ -275,6 +277,7 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
             "[async_unload_entry] Last keymaster entry unloaded, cleaning up strategy resource"
         )
         await async_cleanup_strategy_resource(hass)
+        await async_remove_panel(hass)
 
     return unload_ok
 

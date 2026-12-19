@@ -221,6 +221,34 @@ async def test_unload_entry_preserves_pending_all_lock_notification(hass) -> Non
     await coordinator.async_shutdown()
 
 
+async def test_unload_removes_panel_only_when_no_other_entry_exists(hass) -> None:
+    """The panel goes with the last existing entry, counted by existence, not load state."""
+    entry = MockConfigEntry(domain=DOMAIN, data=CONFIG_DATA, version=3)
+    other = MockConfigEntry(domain=DOMAIN, data=CONFIG_DATA, version=3)
+    existing = [entry, other]
+
+    with (
+        patch.object(
+            hass.config_entries, "async_forward_entry_unload", new_callable=AsyncMock, return_value=True
+        ),
+        patch.object(hass.config_entries, "async_entries", side_effect=lambda *_: list(existing)),
+        patch("custom_components.keymaster.async_cleanup_strategy_resource", new_callable=AsyncMock),
+        patch("custom_components.keymaster.async_remove_panel", new_callable=AsyncMock) as remove,
+    ):
+        # Another entry still exists, so unloading does not remove the panel.
+        assert await async_unload_entry(hass, entry)
+        remove.assert_not_awaited()
+
+        # Unloaded-but-not-removed entries still count, so the panel stays.
+        assert await async_unload_entry(hass, other)
+        remove.assert_not_awaited()
+
+        # Once the first entry is actually removed, unloading the last removes it once.
+        existing.remove(entry)
+        assert await async_unload_entry(hass, other)
+        remove.assert_awaited_once_with(hass)
+
+
 async def test_unload_clears_only_the_unloaded_entries_history(hass) -> None:
     """Unloading one lock cannot erase another lock's failure history."""
     entry = MockConfigEntry(domain=DOMAIN, data=CONFIG_DATA, version=3)
@@ -944,3 +972,43 @@ async def test_reload_preserves_strategy_resource(
     await hass.async_block_till_done()
 
     assert [i for i in fake_lovelace_resources if i["url"] == STRATEGY_PATH]
+
+
+async def test_reload_brings_panel_back(
+    hass,
+    lock_kwikset_910,
+    integration,
+    fake_lovelace_resources,
+) -> None:
+    """Reloading the only entry removes then re-registers the sidebar panel."""
+    entry = MockConfigEntry(domain=DOMAIN, title="frontdoor", data=CONFIG_DATA, version=3)
+    entry.add_to_hass(hass)
+    with (
+        patch("homeassistant.components.panel_custom.async_register_panel", new=AsyncMock()) as reg,
+        patch("homeassistant.components.frontend.async_remove_panel") as rem,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id) is True
+        await hass.async_block_till_done()
+        assert reg.await_count == 1
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert rem.call_count == 1
+        assert reg.await_count == 2
+
+
+async def test_panel_failure_does_not_block_setup(
+    hass,
+    lock_kwikset_910,
+    integration,
+    fake_lovelace_resources,
+) -> None:
+    """A panel registration error must not stop the lock from setting up."""
+    entry = MockConfigEntry(domain=DOMAIN, title="frontdoor", data=CONFIG_DATA, version=3)
+    entry.add_to_hass(hass)
+    with patch(
+        "homeassistant.components.panel_custom.async_register_panel",
+        new=AsyncMock(side_effect=ValueError("taken")),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id) is True
+        await hass.async_block_till_done()
+    assert COORDINATOR in hass.data[DOMAIN]

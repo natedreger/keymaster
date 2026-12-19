@@ -28,6 +28,10 @@ single line of YAML, or add individual lock views to existing dashboards. See
 the [Lovelace Configuration](https://github.com/FutureTense/keymaster/wiki/Lovelace-Configuration-Automatic)
 wiki page for setup instructions and configuration options.
 
+Keymaster also adds itself to the Home Assistant sidebar for administrators,
+with a tabbed page for managing each lock's code slots. The dashboard strategy
+remains optional.
+
 ## Supported Lock Providers
 
 Keymaster supports multiple lock integrations and communication protocols via a

@@ -12,6 +12,14 @@ ISSUE_URL = "https://github.com/FutureTense/keymaster"
 FILES_URL_BASE = f"/{DOMAIN}_files"
 STRATEGY_FILENAME = "keymaster.js"
 STRATEGY_PATH = f"{FILES_URL_BASE}/{STRATEGY_FILENAME}"
+
+# Sidebar panel constants
+PANEL_URL_PATH = "keymaster"
+PANEL_TITLE = "Keymaster"
+PANEL_ICON = "mdi:lock-smart"
+PANEL_WEBCOMPONENT = "keymaster-panel"
+PANEL_DATA_KEY = f"{DOMAIN}_panel"
+
 PLATFORMS: list = [
     Platform.BINARY_SENSOR,
     Platform.BUTTON,

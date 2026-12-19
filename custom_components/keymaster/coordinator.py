@@ -268,6 +268,11 @@ class KeymasterCoordinator(DataUpdateCoordinator):
         self._setup_completed_entry_ids: set[str] = set()
         self._stop_unsub: Callable[[], None] | None = None
         self._shutdown_complete = False
+        # True only once stored data was read successfully; a full save at
+        # shutdown must never replace good stored data after a failed load.
+        self._initial_data_loaded = False
+        # True after async_remove_data so shutdown cannot recreate the store.
+        self._data_removed = False
 
         super().__init__(
             hass,
@@ -308,7 +313,17 @@ class KeymasterCoordinator(DataUpdateCoordinator):
                 self._stop_unsub()
             self._stop_unsub = None
         try:
-            await self.async_flush_pending_save_data()
+            if self._data_removed:
+                self._pending_save_entry_ids.clear()
+            else:
+                await self.async_flush_pending_save_data()
+                # Edits can still be only in memory: debounced refreshes save
+                # 5+ s later, in-progress refreshes already dropped their dirty
+                # ids, and text.async_set_value marks dirty only after the slow
+                # lock call. A full save is a no-op when nothing changed.
+                if self._initial_data_loaded:
+                    self._externally_dirty_entry_ids.clear()
+                    await self._async_save_data()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -553,6 +568,7 @@ class KeymasterCoordinator(DataUpdateCoordinator):
 
             _LOGGER.debug("[async_setup] Imported %s keymaster locks", len(imported_config))
             self.kmlocks = imported_config
+            self._initial_data_loaded = True
             await self._rebuild_lock_relationships()
             await self._update_door_and_lock_state()
             await self._setup_timers()
@@ -698,6 +714,7 @@ class KeymasterCoordinator(DataUpdateCoordinator):
 
     async def async_remove_data(self) -> None:
         """Remove stored data."""
+        self._data_removed = True
         await self._store.async_remove()
         _LOGGER.debug("[remove_data] Stored data removed")
 

@@ -3,6 +3,7 @@
   "name": "keymaster",
   "after_dependencies": [
     "automation",
+    "frontend",
     "http",
     "input_boolean",
     "input_datetime",
@@ -11,6 +12,7 @@
     "local_akuvox",
     "lovelace",
     "mqtt",
+    "panel_custom",
     "schlage",
     "script",
     "template",

@@ -25,3 +25,4 @@ package-lock.json
 .aider*
 .continue/
 .serena/
+.DS_Store

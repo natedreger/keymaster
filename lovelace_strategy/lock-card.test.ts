@@ -408,10 +408,164 @@ describe("writes", () => {
     expect(input(c.el, "PIN").value).toBe("");
     await blur(c.el, input(c.el, "Name"));
     await blur(c.el, input(c.el, "PIN"));
-    expect(c.callService).not.toHaveBeenCalled();
+    // The typed values went to slot 1's own entities, once each, never slot 2's.
+    expect(c.callService).toHaveBeenCalledTimes(2);
+    expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_name", value: "Half typed" });
+    expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_pin", value: "5555" });
     qa(c.el, '[role="tab"]')[0].click();
     await settle(c.el);
     expect(input(c.el, "Name").value).toBe("Nate");
+  });
+
+  it("sends a pending valid draft when switching slots without a blur", async () => {
+    const c = await mount();
+    await type(c.el, input(c.el, "PIN"), "7391");
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledTimes(1);
+    expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_pin", value: "7391" });
+  });
+
+  it("does not send twice when blur or Enter also fires", async () => {
+    const c = await mount();
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, "7391");
+    pin.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+    qa(c.el, '[role="tab"]')[1].click();
+    await blur(c.el, pin);
+    expect(c.callService).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send an unchanged draft when switching", async () => {
+    const c = await mount();
+    await type(c.el, input(c.el, "Name"), "Nate");
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("stays on the slot and shows the error when a draft is invalid", async () => {
+    const c = await mount();
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, "123");
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    expect(c.callService).not.toHaveBeenCalled();
+    expect(qa(c.el, '[role="tab"]')[0].getAttribute("aria-selected")).toBe("true");
+    expect(input(c.el, "PIN").value).toBe("123");
+    const err = q(c.el, ".err")!;
+    expect(err.textContent).toBeTruthy();
+    expect(err.textContent).not.toContain("123");
+    // Escape still discards, after which switching works.
+    input(c.el, "PIN").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle(c.el);
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    expect(qa(c.el, '[role="tab"]')[1].getAttribute("aria-selected")).toBe("true");
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("keeps focus on the current tab when an arrow-key switch is refused", async () => {
+    const c = await mount();
+    await type(c.el, input(c.el, "PIN"), "123");
+    const tab = qa(c.el, '[role="tab"]')[0];
+    tab.focus();
+    tab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    await settle(c.el);
+    expect(qa(c.el, '[role="tab"]')[0].getAttribute("aria-selected")).toBe("true");
+    expect(c.el.shadowRoot!.activeElement).toBe(qa(c.el, '[role="tab"]')[0]);
+  });
+
+  it("alerts with the slot number, not the value, when a save started by switching fails", async () => {
+    const callService = vi.fn().mockRejectedValue(new Error(`bad pin ${FAKE_PIN}`));
+    const c = await mount({ callService });
+    await type(c.el, input(c.el, "PIN"), "7391");
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    const alert = q(c.el, ".alert")!;
+    expect(alert.textContent).toContain("slot 1");
+    expect(alert.textContent).not.toContain("7391");
+    expect(alert.textContent).not.toContain(FAKE_PIN);
+    // The new slot's fields were not touched, and returning clears the alert.
+    expect(input(c.el, "PIN").value).toBe("");
+    qa(c.el, '[role="tab"]')[0].click();
+    await settle(c.el);
+    expect(q(c.el, ".alert")).toBeNull();
+  });
+
+  it("alerts when a blur-started save fails after the user switched slots", async () => {
+    let reject!: (e: Error) => void;
+    const callService = vi.fn(() => new Promise<void>((_, r) => (reject = r)));
+    const c = await mount({ callService });
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, "7391");
+    await blur(c.el, pin);
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    expect(callService).toHaveBeenCalledTimes(1);
+    reject(new Error(`bad pin ${FAKE_PIN}`));
+    await settle(c.el);
+    const alert = q(c.el, ".alert")!;
+    expect(alert.textContent).toContain("slot 1");
+    expect(alert.textContent).not.toContain("7391");
+    expect(alert.textContent).not.toContain(FAKE_PIN);
+  });
+
+  it("shows only the inline error when a save fails while still on the slot", async () => {
+    const callService = vi.fn().mockRejectedValue(new Error("nope"));
+    const c = await mount({ callService });
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, "7391");
+    await blur(c.el, pin);
+    expect(q(c.el, ".err")!.textContent).toContain("Couldn't save");
+    expect(q(c.el, ".alert")).toBeNull();
+  });
+
+  it("does not raise the card alert when a flushed save fails after returning to that slot", async () => {
+    let reject!: (e: Error) => void;
+    const callService = vi.fn(() => new Promise<void>((_, r) => (reject = r)));
+    const c = await mount({ callService });
+    await type(c.el, input(c.el, "PIN"), "7391");
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    qa(c.el, '[role="tab"]')[0].click();
+    await settle(c.el);
+    reject(new Error("nope"));
+    await settle(c.el);
+    expect(q(c.el, ".alert")).toBeNull();
+    expect(q(c.el, ".err")!.textContent).toContain("Couldn't save");
+  });
+
+  it("sends valid drafts and drops invalid ones when the card is disconnected", async () => {
+    const c = await mount();
+    await type(c.el, input(c.el, "Name"), "Zed");
+    await type(c.el, input(c.el, "PIN"), "12");
+    c.el.remove();
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledTimes(1);
+    expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_name", value: "Zed" });
+  });
+
+  it("sends pending drafts before a config change resets the card", async () => {
+    const c = await mount();
+    await type(c.el, input(c.el, "Name"), "Zed");
+    c.el.setConfig({ type: "custom:keymaster-lock-card", config_entry_id: "other" });
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_name", value: "Zed" });
+  });
+
+  it("shows Not saved yet for an unsent value and Saving… while it is in flight", async () => {
+    let release!: () => void;
+    const callService = vi.fn(() => new Promise<void>((r) => (release = r)));
+    const c = await mount({ callService });
+    expect(q(c.el, ".pending")).toBeNull();
+    const name = input(c.el, "Name");
+    await type(c.el, name, "Zed");
+    expect(q(c.el, ".pending")!.textContent).toBe("Not saved yet");
+    await blur(c.el, name);
+    expect(q(c.el, ".pending")!.textContent).toBe("Saving…");
+    release();
+    await settle(c.el);
   });
 
   it("switches use the normal services against the registry entity id", async () => {
@@ -814,4 +968,12 @@ describe("child locks", () => {
 
 beforeEach(() => {
   document.body.innerHTML = "";
+});
+
+describe("without ha-icon", () => {
+  it("renders the PIN eye as inline SVG, not ha-icon", async () => {
+    const c = await mount();
+    expect(q(c.el, "ha-icon")).toBeNull();
+    expect(q(c.el, 'button[aria-label="Show PIN"] svg.eye')).toBeTruthy();
+  });
 });

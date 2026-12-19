@@ -44,7 +44,7 @@ describe("main.ts custom element registrations", () => {
     for (const name of ALL_ELEMENTS) {
       expect(defineSpy).toHaveBeenCalledWith(name, expect.any(Function));
     }
-    expect(defineSpy).toHaveBeenCalledTimes(8);
+    expect(defineSpy).toHaveBeenCalledTimes(9);
   });
 
   it("skips registration when elements are already defined", async () => {
@@ -87,9 +87,9 @@ describe("main.ts custom element registrations", () => {
       expect(primaryCtor).not.toBe(aliasCtor);
     }
 
-    // All eight constructors should be unique
+    // All nine constructors should be unique
     const ctors = [...defined.values()];
-    expect(new Set(ctors).size).toBe(8);
+    expect(new Set(ctors).size).toBe(9);
   });
 
   it("lists the lock card once in window.customCards", async () => {

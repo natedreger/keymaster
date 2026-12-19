@@ -1,5 +1,6 @@
 import { KeymasterDashboardStrategy } from "./dashboard-strategy";
 import { KeymasterLockCard } from "./lock-card";
+import { KeymasterPanel } from "./lock-panel";
 import { KeymasterPinRow } from "./pin-row";
 import { KeymasterSectionStrategy } from "./section-strategy";
 import { KeymasterViewStrategy } from "./view-strategy";
@@ -21,6 +22,7 @@ declare global {
     "ll-strategy-section-keymaster-section": KeymasterSectionStrategyAlias;
     "keymaster-pin-row": KeymasterPinRow;
     "keymaster-lock-card": KeymasterLockCard;
+    "keymaster-panel": KeymasterPanel;
   }
   interface Window {
     customCards?: Array<Record<string, unknown>>;
@@ -71,6 +73,10 @@ if (!customElements.get("keymaster-pin-row")) {
 }
 if (!customElements.get("keymaster-lock-card")) {
   customElements.define("keymaster-lock-card", KeymasterLockCard);
+}
+
+if (!customElements.get("keymaster-panel")) {
+  customElements.define("keymaster-panel", KeymasterPanel);
 }
 
 // Show the card in Home Assistant's card picker (once, even if loaded twice).

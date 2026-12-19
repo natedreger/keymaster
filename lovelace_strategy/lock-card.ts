@@ -1,4 +1,4 @@
-import { LitElement, PropertyValues, css, html, nothing } from "lit";
+import { LitElement, PropertyValues, css, html, nothing, svg } from "lit";
 import { keyed } from "lit/directives/keyed.js";
 import { live } from "lit/directives/live.js";
 
@@ -41,8 +41,20 @@ export const REMASK_TIMEOUT_MS = 30_000;
 /** How long an accepted value stays on screen while waiting for the state update. */
 const SETTLE_TIMEOUT_MS = 4_000;
 
+// Inline icons: ha-icon may not be defined when the card runs in a custom panel
+// that was opened before Lovelace loaded.
+const EYE_PATH =
+  "M12,9A3,3 0 0,0 9,12A3,3 0 0,0 12,15A3,3 0 0,0 15,12A3,3 0 0,0 12,9M12,17A5,5 0 0,1 7,12A5,5 0 0,1 12,7A5,5 0 0,1 17,12A5,5 0 0,1 12,17M12,4.5C7,4.5 2.73,7.61 1,12C2.73,16.39 7,19.5 12,19.5C17,19.5 21.27,16.39 23,12C21.27,7.61 17,4.5 12,4.5Z";
+const EYE_OFF_PATH =
+  "M11.83,9L15,12.16C15,12.11 15,12.05 15,12A3,3 0 0,0 12,9C11.94,9 11.89,9 11.83,9M7.53,9.8L9.08,11.35C9.03,11.56 9,11.77 9,12A3,3 0 0,0 12,15C12.22,15 12.44,14.97 12.65,14.92L14.2,16.47C13.53,16.8 12.79,17 12,17A5,5 0 0,1 7,12C7,11.21 7.2,10.47 7.53,9.8M2,4.27L4.28,6.55L4.73,7C3.08,8.3 1.78,10 1,12C2.73,16.39 7,19.5 12,19.5C13.55,19.5 15.03,19.2 16.38,18.66L16.81,19.08L19.73,22L21,20.73L3.27,3M12,7A5,5 0 0,1 17,12C17,12.64 16.87,13.26 16.64,13.82L19.57,16.75C21.07,15.5 22.27,13.86 23,12C21.27,7.61 17,4.5 12,4.5C10.6,4.5 9.26,4.75 8,5.2L10.17,7.35C10.74,7.13 11.35,7 12,7Z";
+function eyeIcon(off: boolean) {
+  return html`<svg class="eye" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+    ${svg`<path fill="currentColor" d=${off ? EYE_OFF_PATH : EYE_PATH}></path>`}
+  </svg>`;
+}
+
 /** HA's callWS rejects with a plain {code, message} object, not an Error. */
-function errorMessage(err: unknown): string {
+export function errorMessage(err: unknown): string {
   if (typeof err === "string") {
     return err;
   }
@@ -124,6 +136,7 @@ export class KeymasterLockCard extends LitElement {
     _revealed: { state: true },
     _confirmReset: { state: true },
     _childVersion: { state: true },
+    _failedSlots: { state: true },
   };
 
   static getStubConfig(): Record<string, unknown> {
@@ -147,6 +160,10 @@ export class KeymasterLockCard extends LitElement {
   private _revealed = false;
   private _confirmReset = false;
   private _childVersion = 0;
+  /** Slots whose background save (started by leaving the slot) failed. */
+  private _failedSlots: number[] = [];
+  /** Which field kind and slot each draft belongs to, recorded when typed. */
+  private _draftInfo = new Map<string, { kind: string; slot: number }>();
   private _childEls = new Map<number, HTMLElement>();
   private _childErrors = new Map<number, string>();
   private _childLoading = new Set<number>();
@@ -189,6 +206,11 @@ export class KeymasterLockCard extends LitElement {
   public disconnectedCallback(): void {
     super.disconnectedCallback();
     this._remask();
+    // Navigating away (panel lock switch, sidebar) must not lose typed values.
+    // Invalid drafts can only be dropped here.
+    this._flushDrafts({ refuseInvalid: false, alert: false });
+    this._drafts = {};
+    this._draftInfo.clear();
     for (const { timer } of this._settle.values()) {
       clearTimeout(timer);
     }
@@ -198,7 +220,11 @@ export class KeymasterLockCard extends LitElement {
   /* ----------------------------- loading ----------------------------- */
 
   private _resetForConfig(): void {
+    // Send what the user typed before dropping it (to the original entities).
+    this._flushDrafts({ refuseInvalid: false, alert: false });
     this._loadId++;
+    this._failedSlots = [];
+    this._draftInfo.clear();
     this._status = "idle";
     this._loadError = "";
     this._meta = undefined;
@@ -440,12 +466,13 @@ export class KeymasterLockCard extends LitElement {
     void this._service("switch", on ? "turn_on" : "turn_off", entityId);
   }
 
-  private _onInput(entityId: string, ev: Event): void {
+  private _onInput(entityId: string, kind: string, ev: Event): void {
     const pending = this._settle.get(entityId);
     if (pending) {
       clearTimeout(pending.timer);
       this._settle.delete(entityId);
     }
+    this._draftInfo.set(entityId, { kind, slot: this._selected });
     this._setDraft(entityId, (ev.target as HTMLInputElement).value);
     this._setError(entityId);
   }
@@ -456,43 +483,125 @@ export class KeymasterLockCard extends LitElement {
       void this._commit(entityId, kind);
     } else if (ev.key === "Escape") {
       this._setDraft(entityId);
+      this._draftInfo.delete(entityId);
       this._setError(entityId);
     }
   }
 
-  /** Validate and send a draft. Only ever called on blur or Enter. */
-  private async _commit(entityId: string, kind: string): Promise<void> {
+  /**
+   * Decide what to do with a draft. "skip" means leave it alone (nothing typed,
+   * or a send for it is already in flight or accepted), so a value is never
+   * sent twice.
+   */
+  private _judge(
+    entityId: string,
+    kind: string,
+  ):
+    | { act: "skip" }
+    | { act: "drop" }
+    | { act: "same" }
+    | { act: "invalid"; error: string }
+    | { act: "send"; value: string; spec: FieldSpec } {
     const raw = this._drafts[entityId];
     if (raw === undefined || this._busy[entityId] || this._settle.has(entityId)) {
-      return;
+      return { act: "skip" };
     }
     const state = this._st(entityId);
-    if (!state || state.state === "unavailable") {
+    const spec = FIELD_SPECS[kind];
+    if (!state || state.state === "unavailable" || !spec) {
+      return { act: "drop" };
+    }
+    const result = spec.validate(raw, state, this._tz);
+    if (!result.ok) {
+      return { act: "invalid", error: result.error };
+    }
+    if (spec.same(result.value, state)) {
+      return { act: "same" };
+    }
+    return { act: "send", value: result.value, spec };
+  }
+
+  /** Validate and send a draft. Called on blur or Enter. */
+  private async _commit(entityId: string, kind: string): Promise<void> {
+    const state = this._st(entityId);
+    const j = this._judge(entityId, kind);
+    if (j.act === "skip") {
+      return;
+    }
+    if (j.act === "drop") {
       this._setDraft(entityId);
       return;
     }
-    const spec = FIELD_SPECS[kind];
-    const result = spec.validate(raw, state, this._tz);
-    if (!result.ok) {
-      this._setError(entityId, result.error);
+    if (j.act === "invalid") {
+      this._setError(entityId, j.error);
       return;
     }
-    if (spec.same(result.value, state)) {
+    if (j.act === "same") {
       this._setDraft(entityId);
       this._setError(entityId);
       return;
     }
-    const [domain, service, data] = spec.call(result.value);
+    const slot = this._draftInfo.get(entityId)?.slot ?? this._selected;
+    const gen = this._loadId;
+    const [domain, service, data] = j.spec.call(j.value);
     const ok = await this._service(domain, service, entityId, data);
     if (!ok) {
       this._setDraft(entityId); // restore the real value
+      // The user may have switched slots while this was in flight.
+      if (gen === this._loadId && this._selected !== slot) {
+        this._noteFailedSlot(slot);
+      }
       return;
     }
     // Keep showing the accepted value until the state catches up.
     const timer = setTimeout(() => this._endSettle(entityId), SETTLE_TIMEOUT_MS);
     this._settle.set(entityId, { from: this._st(entityId)?.state, timer });
-    if (this._st(entityId)?.state !== state.state) {
+    if (this._st(entityId)?.state !== state?.state) {
       this._endSettle(entityId);
+    }
+  }
+
+  /**
+   * Send every valid, changed draft that is not already sent or in flight.
+   * With refuseInvalid, nothing is sent if any draft is invalid: the errors are
+   * shown and false is returned so the caller can stay where it is.
+   * Sends are fire-and-forget; _service marks the entity busy synchronously, so
+   * a later blur, Enter or second flush cannot send the same value again.
+   */
+  private _flushDrafts(opts: { refuseInvalid: boolean; alert: boolean }): boolean {
+    const sends: Array<{ id: string; slot: number; value: string; spec: FieldSpec }> = [];
+    const errors: Record<string, string> = {};
+    for (const id of Object.keys(this._drafts)) {
+      const info = this._draftInfo.get(id);
+      if (!info) {
+        continue;
+      }
+      const j = this._judge(id, info.kind);
+      if (j.act === "invalid") {
+        errors[id] = j.error;
+      } else if (j.act === "send") {
+        sends.push({ id, slot: info.slot, value: j.value, spec: j.spec });
+      }
+    }
+    if (opts.refuseInvalid && Object.keys(errors).length) {
+      this._errors = { ...this._errors, ...errors };
+      return false;
+    }
+    const gen = this._loadId;
+    for (const { id, slot, value, spec } of sends) {
+      const [domain, service, data] = spec.call(value);
+      void this._service(domain, service, id, data).then((ok) => {
+        if (!ok && opts.alert && gen === this._loadId && this._selected !== slot) {
+          this._noteFailedSlot(slot);
+        }
+      });
+    }
+    return true;
+  }
+
+  private _noteFailedSlot(slot: number): void {
+    if (!this._failedSlots.includes(slot)) {
+      this._failedSlots = [...this._failedSlots, slot].sort((a, b) => a - b);
     }
   }
 
@@ -504,13 +613,21 @@ export class KeymasterLockCard extends LitElement {
     this._confirmReset = false;
   }
 
-  private _selectSlot(slot: number): void {
+  /** Returns false when the switch was refused because a draft is invalid. */
+  private _selectSlot(slot: number): boolean {
     if (slot === this._selected) {
-      return;
+      return true;
+    }
+    // Valid edits are sent to their own entities first; an invalid one keeps
+    // the user here with its inline error rather than being silently dropped.
+    if (!this._flushDrafts({ refuseInvalid: true, alert: true })) {
+      return false;
     }
     // Nothing in progress may follow the user into another slot.
     this._selected = slot;
+    this._failedSlots = this._failedSlots.filter((n) => n !== slot);
     this._drafts = {};
+    this._draftInfo.clear();
     this._errors = {};
     this._confirmReset = false;
     for (const { timer } of this._settle.values()) {
@@ -518,6 +635,12 @@ export class KeymasterLockCard extends LitElement {
     }
     this._settle.clear();
     this._remask();
+    return true;
+  }
+
+  private async _focusInvalid(): Promise<void> {
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLElement>('.input[aria-invalid="true"]')?.focus();
   }
 
   private async _onTabKey(ev: KeyboardEvent): Promise<void> {
@@ -543,7 +666,7 @@ export class KeymasterLockCard extends LitElement {
         return;
     }
     ev.preventDefault();
-    this._selectSlot(slots[next]);
+    this._selectSlot(slots[next]); // if refused, focus stays on the current tab
     await this.updateComplete;
     this.renderRoot
       .querySelector<HTMLElement>('[role="tab"][tabindex="0"]')
@@ -633,6 +756,16 @@ export class KeymasterLockCard extends LitElement {
             This lock is offline. Changes can't be made until it reconnects.
           </div>`
         : nothing}
+      ${this._failedSlots.length
+        ? html`<div class="alert" role="alert">
+            <div>
+              ${`Couldn't save your change to ${this._failedSlots.length === 1 ? "slot" : "slots"} ${this._failedSlots.join(", ")}. Open it to check and try again.`}
+            </div>
+            <button class="btn" type="button" @click=${() => (this._failedSlots = [])}>
+              Dismiss
+            </button>
+          </div>`
+        : nothing}
       ${this._renderTabs(lock)}
       ${slot
         ? html`<div
@@ -667,7 +800,11 @@ export class KeymasterLockCard extends LitElement {
           aria-controls="panel"
           aria-label="${label}, slot ${s.slot}, ${cueText}"
           tabindex=${selected ? "0" : "-1"}
-          @click=${() => this._selectSlot(s.slot)}
+          @click=${() => {
+            if (!this._selectSlot(s.slot)) {
+              void this._focusInvalid();
+            }
+          }}
         >
           <span class="dot ${cue}" aria-hidden="true"></span>
           <span class="tab-label">${label}</span>
@@ -698,6 +835,27 @@ export class KeymasterLockCard extends LitElement {
       }
     }
     return nothing;
+  }
+
+  /** "Not saved yet" while a typed value is unsent, "Saving…" while it is on its way. */
+  private _saveState(id: string | undefined) {
+    if (!id || this._errors[id]) {
+      return nothing;
+    }
+    if (this._busy[id] || this._settle.has(id)) {
+      return html`<div class="pending" role="status">Saving…</div>`;
+    }
+    const draft = this._drafts[id];
+    const kind = this._draftInfo.get(id)?.kind;
+    const state = this._st(id);
+    if (draft === undefined || !kind || !state) {
+      return nothing;
+    }
+    const r = FIELD_SPECS[kind].validate(draft, state, this._tz);
+    if (r.ok && FIELD_SPECS[kind].same(r.value, state)) {
+      return nothing;
+    }
+    return html`<div class="pending" role="status">Not saved yet</div>`;
   }
 
   private _switch(label: string, id: string | undefined, opts: { compact?: boolean } = {}) {
@@ -752,7 +910,7 @@ export class KeymasterLockCard extends LitElement {
       autocomplete=${attrs.masked ? "new-password" : "off"}
       .value=${live(shown)}
       ?disabled=${!this._writable(id)}
-      @input=${(e: Event) => this._onInput(id, e)}
+      @input=${(e: Event) => this._onInput(id, kind, e)}
       @blur=${() => void this._commit(id, kind)}
       @keydown=${(e: KeyboardEvent) => this._onKey(id, kind, e)}
     />`;
@@ -786,7 +944,7 @@ export class KeymasterLockCard extends LitElement {
           <div class="field">
             <label class="lbl">Name</label>
             ${this._input(slot.name, "name", "Name", { type: "text", value: nameValue })}
-            ${this._fieldError(slot.name)}
+            ${this._saveState(slot.name)}${this._fieldError(slot.name)}
           </div>
           <div class="field">
             <label class="lbl">PIN</label>
@@ -806,12 +964,12 @@ export class KeymasterLockCard extends LitElement {
                     ?disabled=${!isUsable(pinState)}
                     @click=${() => this._toggleReveal(pinState)}
                   >
-                    <ha-icon .icon=${this._revealed ? "mdi:eye-off" : "mdi:eye"}></ha-icon>
+                    ${eyeIcon(this._revealed)}
                   </button>`
                 : nothing}
             </div>
             <div class="hint">Digits only, at least 4. Leave empty to clear the code.</div>
-            ${this._fieldError(slot.pin)}
+            ${this._saveState(slot.pin)}${this._fieldError(slot.pin)}
           </div>
         </div>
         <div class="switches">
@@ -863,7 +1021,7 @@ export class KeymasterLockCard extends LitElement {
               type: "number",
               value: n === "" ? "" : String(Number(n)),
             })}
-            ${this._fieldError(slot.count)}
+            ${this._saveState(slot.count)}${this._fieldError(slot.count)}
             ${this._warn(usesIssue(this._st(slot.countEnabled), count))}
           </div>`
         : nothing}
@@ -885,7 +1043,7 @@ export class KeymasterLockCard extends LitElement {
                 type: "datetime-local",
                 value: isoToZonedLocal(valueOf(start), this._tz),
               })}
-              ${this._fieldError(slot.dateStart)}
+              ${this._saveState(slot.dateStart)}${this._fieldError(slot.dateStart)}
             </div>
             <div class="field">
               <label class="lbl">Ends</label>
@@ -893,7 +1051,7 @@ export class KeymasterLockCard extends LitElement {
                 type: "datetime-local",
                 value: isoToZonedLocal(valueOf(end), this._tz),
               })}
-              ${this._fieldError(slot.dateEnd)}
+              ${this._saveState(slot.dateEnd)}${this._fieldError(slot.dateEnd)}
             </div>
             <div class="hint wide">Times are in ${this._tz}.</div>
             <div class="wide">
@@ -996,6 +1154,7 @@ export class KeymasterLockCard extends LitElement {
       <span>${this._switch(`${name} allowed`, day.allowed, { compact: true })}</span>
       <div class="hours ${off ? "off" : ""}">${hours}</div>
       <div class="day-msg">
+        ${this._saveState(day.start)}${this._saveState(day.end)}
         ${this._fieldError(day.allowed, day.limitByTime, day.includeExclude, day.start, day.end)}
         ${this._warn(issue)}
       </div>
@@ -1036,6 +1195,16 @@ export class KeymasterLockCard extends LitElement {
     :host {
       display: block;
       container-type: inline-size;
+    }
+    ha-card:not(:defined) {
+      display: block;
+      background: var(--ha-card-background, var(--card-background-color, #fff));
+      border: 1px solid var(--ha-card-border-color, var(--divider-color, #e0e0e0));
+      border-radius: var(--ha-card-border-radius, 12px);
+      box-shadow: var(--ha-card-box-shadow, none);
+    }
+    .eye {
+      display: block;
     }
     .card {
       padding: 16px;
@@ -1210,6 +1379,12 @@ export class KeymasterLockCard extends LitElement {
     .hint {
       margin-top: 4px;
       font-size: var(--ha-font-size-s, 12px);
+      color: var(--secondary-text-color);
+    }
+    .pending {
+      margin-top: 4px;
+      font-size: var(--ha-font-size-s, 12px);
+      font-style: italic;
       color: var(--secondary-text-color);
     }
     .err {

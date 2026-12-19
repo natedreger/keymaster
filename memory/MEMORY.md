@@ -1,2 +1,3 @@
 - [GitHub issue sync](github-issue-sync.md) — sync to the fork with -R; never to upstream
 - [Home Assistant deploy](home-assistant-deploy.md) — "deploy" copies to the live share; the owner restarts HA
+- [Front end first](frontend-first.md) — UI work leaves Python alone; separate front-end and back-end commits

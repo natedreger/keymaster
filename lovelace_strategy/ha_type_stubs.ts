@@ -18,6 +18,7 @@ export interface HomeAssistant {
   resources: object;
   states: HassEntities;
   user?: HassUser;
+  locale?: { language?: string };
   callService(domain: string, service: string, data?: object): Promise<void>;
   callWS<T>(msg: MessageBase): Promise<T>;
 }
@@ -64,4 +65,9 @@ export interface KeymasterViewMetadataResponse {
   config_entry_id: string;
   slot_start: number;
   slot_count: number;
+}
+
+/** Section config used for child locks (rendered with HA's own card helpers) */
+export interface LovelaceCardHelpers {
+  createCardElement(config: object): HTMLElement | Promise<HTMLElement>;
 }

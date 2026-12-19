@@ -96,16 +96,44 @@ describe("KeymasterViewStrategy", () => {
         type: "keymaster/get_view_metadata",
         config_entry_id: "abc123",
       });
-      // View strategy now generates section strategies
+      // One section holding the tabbed lock card
       expect(result.type).toBe("sections");
-      expect(result.sections).toHaveLength(3);
+      expect(result.max_columns).toBe(2);
+      expect(result.sections).toHaveLength(1);
       expect(result.sections![0]).toEqual({
-        strategy: {
-          type: "custom:keymaster",
-          config_entry_id: "abc123",
-          slot_num: 1,
-        },
+        type: "grid",
+        column_span: 2,
+        cards: [
+          {
+            type: "custom:keymaster-lock-card",
+            config_entry_id: "abc123",
+            grid_options: { columns: "full" },
+          },
+        ],
       });
+    });
+
+    it("passes limit visibility options to the card, only when set", async () => {
+      const hass = createMockHass({
+        callWS: vi.fn().mockResolvedValue(createMockResponse()),
+      });
+
+      const result = await KeymasterViewStrategy.generate(
+        {
+          type: "custom:keymaster",
+          lock_name: "Test Lock",
+          show_uses: false,
+          show_weekly_schedule: true,
+        },
+        hass,
+      );
+
+      const card = (result.sections![0] as { cards: Record<string, unknown>[] })
+        .cards[0];
+      expect(card.lock_name).toBe("Test Lock");
+      expect(card.show_uses).toBe(false);
+      expect(card.show_weekly_schedule).toBe(true);
+      expect("show_date_range" in card).toBe(false);
     });
 
     it("calls websocket with lock_name when provided", async () => {
@@ -123,9 +151,8 @@ describe("KeymasterViewStrategy", () => {
         type: "keymaster/get_view_metadata",
         lock_name: "Test Lock",
       });
-      // View strategy now generates section strategies
       expect(result.type).toBe("sections");
-      expect(result.sections).toHaveLength(3);
+      expect(result.sections).toHaveLength(1);
     });
 
     it("returns error view when websocket call fails with lock_name", async () => {

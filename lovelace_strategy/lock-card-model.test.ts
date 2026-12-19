@@ -1,0 +1,248 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  RegistryEntry,
+  type SlotEntities,
+  StateMap,
+  dateRangeIssue,
+  dayHoursIssue,
+  hiddenActiveLimits,
+  limitVisibility,
+  lockOffline,
+  noDaysAllowed,
+  normalizeTime,
+  propSlug,
+  resolveEntities,
+  tabLabel,
+  uniqueIdFor,
+  usesIssue,
+  validateCount,
+  validateName,
+  validatePin,
+  validateTime,
+} from "./lock-card-model";
+
+const ENTRY = "01ABC";
+
+function reg(prop: string, entityId: string, extra: Partial<RegistryEntry> = {}): RegistryEntry {
+  return {
+    entity_id: entityId,
+    platform: "keymaster",
+    config_entry_id: ENTRY,
+    unique_id: uniqueIdFor(ENTRY, prop),
+    disabled_by: null,
+    ...extra,
+  };
+}
+
+const st = (state: string, attributes: Record<string, unknown> = {}) => ({ state, attributes });
+
+describe("entity mapping", () => {
+  it("builds unique ids the way entity.py does", () => {
+    expect(propSlug("switch.code_slots:1.accesslimit_day_of_week:0.dow_enabled")).toBe(
+      "switch_code_slots_1_accesslimit_day_of_week_0_dow_enabled",
+    );
+    expect(uniqueIdFor("E", "text.code_slots:12.pin")).toBe("E_text_code_slots_12_pin");
+  });
+
+  it("uses registry entity ids even when the user renamed them", () => {
+    const registry = [
+      reg("text.code_slots:1.name", "text.my_custom_name_box"),
+      reg("switch.code_slots:1.accesslimit_day_of_week:0.dow_enabled", "switch.mondays"),
+      reg("switch.code_slots:1.accesslimit_day_of_week:6.dow_enabled", "switch.sundays"),
+    ];
+    const lock = resolveEntities(registry, ENTRY, 1, 2);
+    const s1 = lock.slots.get(1)!;
+    expect(s1.name).toBe("text.my_custom_name_box");
+    expect(s1.days[0].allowed).toBe("switch.mondays");
+    expect(s1.days[6].allowed).toBe("switch.sundays");
+    expect(s1.days[3].allowed).toBeUndefined();
+    expect(lock.slots.get(2)!.name).toBeUndefined();
+  });
+
+  it("ignores other platforms, other entries and disabled entities", () => {
+    const registry = [
+      reg("text.code_slots:1.name", "text.other_platform", { platform: "mqtt" }),
+      reg("text.code_slots:1.pin", "text.other_entry", { config_entry_id: "OTHER" }),
+      reg("switch.code_slots:1.enabled", "switch.disabled", { disabled_by: "user" }),
+      reg("switch.code_slots:1.notifications", "switch.ok"),
+    ];
+    const s1 = resolveEntities(registry, ENTRY, 1, 1).slots.get(1)!;
+    expect(s1.name).toBeUndefined();
+    expect(s1.pin).toBeUndefined();
+    expect(s1.enabled).toBeUndefined();
+    expect(s1.notifications).toBe("switch.ok");
+  });
+
+  it("detects child locks by the override_parent entity", () => {
+    const parent = resolveEntities([reg("switch.code_slots:1.enabled", "switch.e")], ENTRY, 1, 1);
+    const child = resolveEntities(
+      [reg("switch.code_slots:1.override_parent", "switch.o")],
+      ENTRY,
+      1,
+      1,
+    );
+    expect(parent.isChild).toBe(false);
+    expect(child.isChild).toBe(true);
+  });
+});
+
+describe("limit visibility", () => {
+  const registry = [
+    reg("switch.code_slots:1.accesslimit_count_enabled", "switch.ce"),
+    reg("number.code_slots:1.accesslimit_count", "number.c"),
+    reg("switch.code_slots:1.accesslimit_day_of_week_enabled", "switch.we"),
+    reg("switch.code_slots:1.accesslimit_day_of_week:0.dow_enabled", "switch.d0"),
+  ];
+  const slot = resolveEntities(registry, ENTRY, 1, 1).slots.get(1)!;
+
+  it("shows limits whose entities exist, hides ones that don't (no date range configured)", () => {
+    expect(limitVisibility(slot, {})).toEqual({ uses: true, dateRange: false, weekly: true });
+  });
+
+  it("false hides a limit; undefined and true show it", () => {
+    expect(limitVisibility(slot, { show_uses: false }).uses).toBe(false);
+    expect(limitVisibility(slot, { show_weekly_schedule: false }).weekly).toBe(false);
+    expect(limitVisibility(slot, { show_uses: true, show_weekly_schedule: true })).toMatchObject({
+      uses: true,
+      weekly: true,
+    });
+  });
+});
+
+describe("validation", () => {
+  it("PIN: digits only, at least 4, or empty to clear; never echoes the PIN", () => {
+    expect(validatePin("", undefined)).toEqual({ ok: true, value: "" });
+    expect(validatePin("1234", undefined)).toEqual({ ok: true, value: "1234" });
+    for (const bad of ["123", "12a4", "12 34-"]) {
+      const r = validatePin(bad, undefined);
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.error).not.toContain(bad);
+      }
+    }
+  });
+
+  it("PIN honours entity min/max/pattern", () => {
+    expect(validatePin("123456", st("1", { max: 5 })).ok).toBe(false);
+    expect(validatePin("12345", st("1", { min: 6 })).ok).toBe(false);
+    expect(validatePin("1234", st("1", { pattern: "[0-9]{6}" })).ok).toBe(false);
+    expect(validatePin("123456", st("1", { pattern: "[0-9]{6}" })).ok).toBe(true);
+  });
+
+  it("name: trimmed, may be empty, limited by max", () => {
+    expect(validateName("  Nate ", undefined)).toEqual({ ok: true, value: "Nate" });
+    expect(validateName("", undefined)).toEqual({ ok: true, value: "" });
+    expect(validateName("x".repeat(11), st("", { max: 10 })).ok).toBe(false);
+  });
+
+  it("count: whole number inside min/max", () => {
+    expect(validateCount("5", undefined)).toEqual({ ok: true, value: "5" });
+    expect(validateCount("0", undefined).ok).toBe(true);
+    expect(validateCount("101", undefined).ok).toBe(false);
+    expect(validateCount("-1", undefined).ok).toBe(false);
+    expect(validateCount("2.5", undefined).ok).toBe(false);
+    expect(validateCount("", undefined).ok).toBe(false);
+    expect(validateCount("7", st("3", { min: 1, max: 5 })).ok).toBe(false);
+  });
+
+  it("time normalisation", () => {
+    expect(normalizeTime("9:00")).toBe("09:00:00");
+    expect(normalizeTime("09:05:07")).toBe("09:05:07");
+    expect(normalizeTime("24:00")).toBe("");
+    expect(validateTime("").ok).toBe(false);
+    expect(validateTime("17:30")).toEqual({ ok: true, value: "17:30:00" });
+  });
+});
+
+describe("incomplete limits (mirrors coordinator._is_slot_active)", () => {
+  it("uses: on without a positive count is flagged", () => {
+    expect(usesIssue(st("on"), st("unknown"))).toMatch(/will not work/);
+    expect(usesIssue(st("on"), st("0"))).toMatch(/No uses are left/);
+    expect(usesIssue(st("on"), st("3"))).toBeUndefined();
+    expect(usesIssue(st("off"), st("0"))).toBeUndefined();
+  });
+
+  it("date range: both ends required when on; end before start flagged", () => {
+    expect(dateRangeIssue(st("on"), st("unknown"), st("2026-02-01T00:00:00+00:00"))).toBeTruthy();
+    expect(dateRangeIssue(st("on"), st("2026-02-01T00:00:00+00:00"), st("2026-01-01T00:00:00+00:00"))).toBeTruthy();
+    expect(dateRangeIssue(st("on"), st("2026-01-01T00:00:00+00:00"), st("2026-02-01T00:00:00+00:00"))).toBeUndefined();
+    expect(dateRangeIssue(st("off"), st("unknown"), st("unknown"))).toBeUndefined();
+  });
+
+  it("day hours: allowed + limited with a missing time is flagged in either mode", () => {
+    const day = { allowed: "a", limitByTime: "l", includeExclude: "i", start: "s", end: "e" };
+    const base: StateMap = { a: st("on"), l: st("on"), i: st("on"), s: st("09:00:00"), e: st("unknown") };
+    expect(dayHoursIssue(day, base)).toBeTruthy();
+    expect(dayHoursIssue(day, { ...base, i: st("off") })).toBeTruthy();
+    expect(dayHoursIssue(day, { ...base, e: st("17:00:00") })).toBeUndefined();
+    expect(dayHoursIssue(day, { ...base, a: st("off") })).toBeUndefined();
+    expect(dayHoursIssue(day, { ...base, l: st("off") })).toBeUndefined();
+  });
+
+  it("day hours: overnight and equal times warn per mode (no wrap past midnight)", () => {
+    const day = { allowed: "a", limitByTime: "l", includeExclude: "i", start: "s", end: "e" };
+    const over: StateMap = { a: st("on"), l: st("on"), i: st("on"), s: st("22:00:00"), e: st("06:00:00") };
+    expect(dayHoursIssue(day, over)).toMatch(/past midnight.*will not work/);
+    expect(dayHoursIssue(day, { ...over, i: st("off") })).toMatch(/past midnight.*no effect.*all day/);
+    const same: StateMap = { ...over, s: st("09:00:00"), e: st("09:00")  };
+    expect(dayHoursIssue(day, same)).toMatch(/same.*will not work/);
+    expect(dayHoursIssue(day, { ...same, i: st("off") })).toMatch(/same.*no effect/);
+    expect(dayHoursIssue(day, { ...over, l: st("off") })).toBeUndefined();
+    expect(dayHoursIssue(day, { ...over, a: st("off") })).toBeUndefined();
+  });
+
+  it("hiddenActiveLimits names hidden limits whose switch is on", () => {
+    const slot = {
+      slot: 1,
+      days: [],
+      countEnabled: "c",
+      dateEnabled: "d",
+      weekEnabled: "w",
+    } as unknown as SlotEntities;
+    const states: StateMap = { c: st("on"), d: st("off"), w: st("on") };
+    expect(hiddenActiveLimits(slot, { show_uses: false, show_date_range: false, show_weekly_schedule: false }, states)).toEqual([
+      "Number of uses",
+      "Weekly schedule",
+    ]);
+    expect(hiddenActiveLimits(slot, {}, states)).toEqual([]);
+  });
+
+  it("no days allowed", () => {
+    const days = [{ allowed: "a" }, { allowed: "b" }];
+    expect(noDaysAllowed(days, { a: st("off"), b: st("off") })).toBe(true);
+    expect(noDaysAllowed(days, { a: st("off"), b: st("on") })).toBe(false);
+    expect(noDaysAllowed(days, { a: st("unavailable"), b: st("off") })).toBe(false);
+  });
+});
+
+describe("lock level", () => {
+  const registry = [
+    reg("binary_sensor.connected", "binary_sensor.net"),
+    reg("switch.code_slots:1.enabled", "switch.e1"),
+    reg("switch.code_slots:2.enabled", "switch.e2"),
+  ];
+  const lock = resolveEntities(registry, ENTRY, 1, 2);
+
+  it("offline when the connection sensor is off or every slot is unavailable", () => {
+    expect(lockOffline(lock, { "binary_sensor.net": st("off") })).toBe(true);
+    expect(
+      lockOffline(lock, {
+        "binary_sensor.net": st("on"),
+        "switch.e1": st("unavailable"),
+        "switch.e2": st("unavailable"),
+      }),
+    ).toBe(true);
+    expect(
+      lockOffline(lock, { "binary_sensor.net": st("on"), "switch.e1": st("on"), "switch.e2": st("unavailable") }),
+    ).toBe(false);
+  });
+
+  it("tab label is the slot name or the number", () => {
+    const reg2 = resolveEntities([reg("text.code_slots:1.name", "text.n1")], ENTRY, 1, 2);
+    expect(tabLabel(reg2.slots.get(1)!, { "text.n1": st("Nate") })).toBe("Nate");
+    expect(tabLabel(reg2.slots.get(1)!, { "text.n1": st("unknown") })).toBe("1");
+    expect(tabLabel(reg2.slots.get(1)!, { "text.n1": st("unavailable") })).toBe("1");
+    expect(tabLabel(reg2.slots.get(2)!, {})).toBe("2");
+  });
+});

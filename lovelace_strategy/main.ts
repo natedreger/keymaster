@@ -1,4 +1,5 @@
 import { KeymasterDashboardStrategy } from "./dashboard-strategy";
+import { KeymasterLockCard } from "./lock-card";
 import { KeymasterPinRow } from "./pin-row";
 import { KeymasterSectionStrategy } from "./section-strategy";
 import { KeymasterViewStrategy } from "./view-strategy";
@@ -19,6 +20,10 @@ declare global {
     "ll-strategy-view-keymaster-view": KeymasterViewStrategyAlias;
     "ll-strategy-section-keymaster-section": KeymasterSectionStrategyAlias;
     "keymaster-pin-row": KeymasterPinRow;
+    "keymaster-lock-card": KeymasterLockCard;
+  }
+  interface Window {
+    customCards?: Array<Record<string, unknown>>;
   }
 }
 
@@ -63,4 +68,19 @@ if (!customElements.get("ll-strategy-section-keymaster-section")) {
 }
 if (!customElements.get("keymaster-pin-row")) {
   customElements.define("keymaster-pin-row", KeymasterPinRow);
+}
+if (!customElements.get("keymaster-lock-card")) {
+  customElements.define("keymaster-lock-card", KeymasterLockCard);
+}
+
+// Show the card in Home Assistant's card picker (once, even if loaded twice).
+window.customCards = window.customCards || [];
+if (!window.customCards.some((c) => c.type === "keymaster-lock-card")) {
+  window.customCards.push({
+    type: "keymaster-lock-card",
+    name: "Keymaster Lock",
+    description:
+      "Tabbed code-slot editor for a Keymaster lock, with collapsible access limits.",
+    preview: false,
+  });
 }

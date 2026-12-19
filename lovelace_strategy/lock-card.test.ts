@@ -1,0 +1,817 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { HomeAssistant } from "./ha_type_stubs";
+import { KeymasterLockCard, REMASK_TIMEOUT_MS } from "./lock-card";
+import { DAY_NAMES, RegistryEntry, uniqueIdFor } from "./lock-card-model";
+
+if (!customElements.get("keymaster-lock-card")) {
+  customElements.define("keymaster-lock-card", KeymasterLockCard);
+}
+
+const ENTRY = "entry1";
+const FAKE_PIN = "4826";
+
+type St = { state: string; attributes: Record<string, unknown> };
+
+function slotProps(slot: number, opts: { dateRange?: boolean; child?: boolean } = {}) {
+  const p = `code_slots:${slot}`;
+  const props: Array<[string, string, string]> = [
+    // [prop, entity_id, ...]
+    [`text.${p}.name`, `text.s${slot}_name`, ""],
+    [`text.${p}.pin`, `text.s${slot}_pin`, ""],
+    [`switch.${p}.enabled`, `switch.s${slot}_enabled`, ""],
+    [`switch.${p}.notifications`, `switch.s${slot}_notif`, ""],
+    [`binary_sensor.${p}.active`, `binary_sensor.s${slot}_active`, ""],
+    [`event.${p}.last_used`, `event.s${slot}_last_used`, ""],
+    [`sensor.${p}.synced`, `sensor.s${slot}_synced`, ""],
+    [`button.${p}.reset`, `button.s${slot}_reset`, ""],
+    [`switch.${p}.accesslimit_count_enabled`, `switch.s${slot}_count_enabled`, ""],
+    [`number.${p}.accesslimit_count`, `number.s${slot}_count`, ""],
+    [`switch.${p}.accesslimit_day_of_week_enabled`, `switch.s${slot}_week_enabled`, ""],
+  ];
+  if (opts.dateRange !== false) {
+    props.push(
+      [`switch.${p}.accesslimit_date_range_enabled`, `switch.s${slot}_date_enabled`, ""],
+      [`datetime.${p}.accesslimit_date_range_start`, `datetime.s${slot}_date_start`, ""],
+      [`datetime.${p}.accesslimit_date_range_end`, `datetime.s${slot}_date_end`, ""],
+    );
+  }
+  if (opts.child) {
+    props.push([`switch.${p}.override_parent`, `switch.s${slot}_override`, ""]);
+  }
+  DAY_NAMES.forEach((_, i) => {
+    const d = `${p}.accesslimit_day_of_week:${i}`;
+    props.push(
+      [`switch.${d}.dow_enabled`, `switch.s${slot}_d${i}_allowed`, ""],
+      [`switch.${d}.limit_by_time`, `switch.s${slot}_d${i}_limit`, ""],
+      [`switch.${d}.include_exclude`, `switch.s${slot}_d${i}_incl`, ""],
+      [`time.${d}.time_start`, `time.s${slot}_d${i}_start`, ""],
+      [`time.${d}.time_end`, `time.s${slot}_d${i}_end`, ""],
+    );
+  });
+  return props;
+}
+
+function makeRegistry(opts: { dateRange?: boolean; child?: boolean; slots?: number } = {}) {
+  const reg: RegistryEntry[] = [
+    {
+      entity_id: "binary_sensor.lock_net",
+      platform: "keymaster",
+      config_entry_id: ENTRY,
+      unique_id: uniqueIdFor(ENTRY, "binary_sensor.connected"),
+    },
+  ];
+  for (let slot = 1; slot <= (opts.slots ?? 2); slot++) {
+    for (const [prop, id] of slotProps(slot, opts)) {
+      reg.push({
+        entity_id: id,
+        platform: "keymaster",
+        config_entry_id: ENTRY,
+        unique_id: uniqueIdFor(ENTRY, prop),
+        disabled_by: null,
+      });
+    }
+  }
+  return reg;
+}
+
+function baseStates(slots = 2): Record<string, St> {
+  const s: Record<string, St> = {
+    "binary_sensor.lock_net": { state: "on", attributes: {} },
+  };
+  const put = (id: string, state: string, attributes: Record<string, unknown> = {}) => {
+    s[id] = { state, attributes };
+  };
+  for (let n = 1; n <= slots; n++) {
+    put(`text.s${n}_name`, n === 1 ? "Nate" : "unknown", { min: 0, max: 100 });
+    put(`text.s${n}_pin`, n === 1 ? FAKE_PIN : "unknown", { min: 0, max: 100, mode: "text" });
+    put(`switch.s${n}_enabled`, n === 1 ? "on" : "off");
+    put(`switch.s${n}_notif`, "off");
+    put(`binary_sensor.s${n}_active`, n === 1 ? "on" : "off");
+    put(`event.s${n}_last_used`, "unknown");
+    put(`sensor.s${n}_synced`, "Synced");
+    put(`button.s${n}_reset`, "unknown");
+    put(`switch.s${n}_count_enabled`, "off");
+    put(`number.s${n}_count`, "unknown", { min: 0, max: 100 });
+    put(`switch.s${n}_date_enabled`, "off");
+    put(`datetime.s${n}_date_start`, "unknown");
+    put(`datetime.s${n}_date_end`, "unknown");
+    put(`switch.s${n}_week_enabled`, n === 1 ? "on" : "off");
+    for (let i = 0; i < 7; i++) {
+      put(`switch.s${n}_d${i}_allowed`, i < 5 ? "on" : "off");
+      put(`switch.s${n}_d${i}_limit`, i === 1 ? "on" : "off");
+      put(`switch.s${n}_d${i}_incl`, "on");
+      put(`time.s${n}_d${i}_start`, i === 1 ? "09:00:00" : "unknown");
+      put(`time.s${n}_d${i}_end`, i === 1 ? "17:00:00" : "unknown");
+    }
+  }
+  return s;
+}
+
+interface Ctx {
+  el: KeymasterLockCard;
+  hass: HomeAssistant;
+  states: Record<string, St>;
+  callService: ReturnType<typeof vi.fn>;
+  callWS: ReturnType<typeof vi.fn>;
+  push(changes: Record<string, St>): Promise<void>;
+}
+
+async function mount(
+  opts: {
+    config?: Record<string, unknown>;
+    registry?: RegistryEntry[];
+    states?: Record<string, St>;
+    admin?: boolean;
+    tz?: string;
+    slots?: number;
+    callService?: ReturnType<typeof vi.fn>;
+    child?: boolean;
+  } = {},
+): Promise<Ctx> {
+  const slots = opts.slots ?? 2;
+  const registry = opts.registry ?? makeRegistry({ child: opts.child, slots });
+  const callWS = vi.fn(async (msg: { type: string }) => {
+    if (msg.type === "keymaster/get_view_metadata") {
+      return { title: "Front Door", badges: [], config_entry_id: ENTRY, slot_start: 1, slot_count: slots };
+    }
+    if (msg.type === "config/entity_registry/list") {
+      return registry;
+    }
+    if (msg.type === "keymaster/get_section_config") {
+      return { type: "grid", cards: [{ type: "markdown", content: "parent values" }] };
+    }
+    throw new Error("unexpected " + msg.type);
+  });
+  const callService = opts.callService ?? vi.fn().mockResolvedValue(undefined);
+  let states = Object.fromEntries(
+    Object.entries(opts.states ?? baseStates(slots)).map(([k, v]) => [k, { entity_id: k, ...v }]),
+  );
+  const makeHass = (): HomeAssistant =>
+    ({
+      config: { time_zone: opts.tz ?? "America/New_York" },
+      states: { ...states },
+      user: { is_admin: opts.admin ?? true },
+      callService,
+      callWS,
+    }) as unknown as HomeAssistant;
+
+  const el = document.createElement("keymaster-lock-card") as KeymasterLockCard;
+  el.setConfig({ type: "custom:keymaster-lock-card", config_entry_id: ENTRY, ...opts.config });
+  el.hass = makeHass();
+  document.body.appendChild(el);
+  await settle(el);
+  const ctx: Ctx = {
+    el,
+    get hass() {
+      return el.hass!;
+    },
+    states: states as unknown as Record<string, St>,
+    callService,
+    callWS,
+    async push(changes) {
+      states = {
+        ...states,
+        ...Object.fromEntries(
+          Object.entries(changes).map(([k, v]) => [k, { entity_id: k, ...v }]),
+        ),
+      };
+      el.hass = makeHass();
+      await settle(el);
+    },
+  };
+  return ctx;
+}
+
+async function settle(el: KeymasterLockCard) {
+  for (let i = 0; i < 5; i++) {
+    await Promise.resolve();
+    await el.updateComplete;
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+const q = <T extends Element = HTMLElement>(el: KeymasterLockCard, sel: string) =>
+  el.shadowRoot!.querySelector<T>(sel);
+const qa = <T extends Element = HTMLElement>(el: KeymasterLockCard, sel: string) =>
+  [...el.shadowRoot!.querySelectorAll<T>(sel)];
+const input = (el: KeymasterLockCard, label: string) =>
+  q<HTMLInputElement>(el, `input[aria-label="${label}"]`)!;
+
+async function type(el: KeymasterLockCard, inp: HTMLInputElement, value: string) {
+  inp.value = value;
+  inp.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle(el);
+}
+async function blur(el: KeymasterLockCard, inp: HTMLInputElement) {
+  inp.dispatchEvent(new Event("blur"));
+  await settle(el);
+}
+
+afterEach(() => {
+  document.body.innerHTML = "";
+  vi.useRealTimers();
+});
+
+describe("loading", () => {
+  it("loads metadata and registry once, not on every hass update", async () => {
+    const c = await mount();
+    expect(c.callWS).toHaveBeenCalledTimes(2);
+    await c.push({ "switch.s1_notif": { state: "on", attributes: {} } });
+    await c.push({ "switch.s1_notif": { state: "off", attributes: {} } });
+    expect(c.callWS).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows an error with retry when loading fails", async () => {
+    const c = await mount();
+    const failing = vi.fn().mockRejectedValue(new Error("boom"));
+    const el = document.createElement("keymaster-lock-card") as KeymasterLockCard;
+    el.setConfig({ type: "x", lock_name: "Nope" });
+    el.hass = { ...c.hass, callWS: failing } as unknown as HomeAssistant;
+    document.body.appendChild(el);
+    await settle(el);
+    expect(q(el, '[role="alert"]')!.textContent).toContain("boom");
+    const retry = qa(el, "button").find((b) => b.textContent!.includes("Retry"))!;
+    el.hass = { ...c.hass } as unknown as HomeAssistant;
+    retry.click();
+    await settle(el);
+    expect(q(el, '[role="tablist"]')).toBeTruthy();
+  });
+
+  it("ignores a stale load when the config changes", async () => {
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((r) => (releaseFirst = r));
+    const reg2 = makeRegistry({ slots: 1 });
+    const callWS = vi.fn(async (msg: { type: string; config_entry_id?: string; lock_name?: string }) => {
+      if (msg.type === "keymaster/get_view_metadata") {
+        if (msg.lock_name === "Old") {
+          await gate;
+          return { title: "Old Lock", badges: [], config_entry_id: ENTRY, slot_start: 1, slot_count: 1 };
+        }
+        return { title: "New Lock", badges: [], config_entry_id: ENTRY, slot_start: 1, slot_count: 1 };
+      }
+      return reg2;
+    });
+    const el = document.createElement("keymaster-lock-card") as KeymasterLockCard;
+    el.hass = {
+      config: { time_zone: "UTC" },
+      states: baseStates(1),
+      callService: vi.fn(),
+      callWS,
+    } as unknown as HomeAssistant;
+    el.setConfig({ type: "x", lock_name: "Old" });
+    document.body.appendChild(el);
+    await settle(el);
+    el.setConfig({ type: "x", lock_name: "New" });
+    await settle(el);
+    releaseFirst();
+    await settle(el);
+    expect(q(el, ".title")!.textContent).toBe("New Lock");
+  });
+
+  it("validates config", () => {
+    const el = new KeymasterLockCard();
+    expect(() => el.setConfig({ type: "x" })).toThrow();
+    expect(() => el.setConfig({ type: "x", lock_name: "a", config_entry_id: "b" })).toThrow();
+    expect(() => el.setConfig({ type: "x", lock_name: "a", show_uses: "no" as unknown as boolean })).toThrow();
+    expect(() => el.setConfig({ type: "x", lock_name: "a" })).not.toThrow();
+    expect(el.getCardSize()).toBeGreaterThan(0);
+    expect(el.getGridOptions()).toHaveProperty("columns");
+    expect(KeymasterLockCard.getStubConfig()).toHaveProperty("type", "custom:keymaster-lock-card");
+  });
+});
+
+describe("tabs", () => {
+  it("labels tabs by name or number with ARIA roles and roving tabindex", async () => {
+    const c = await mount();
+    const tabs = qa(c.el, '[role="tab"]');
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0].textContent).toContain("Nate");
+    expect(tabs[1].textContent!.trim()).toBe("2");
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[1].getAttribute("aria-selected")).toBe("false");
+    expect(tabs[0].getAttribute("tabindex")).toBe("0");
+    expect(tabs[1].getAttribute("tabindex")).toBe("-1");
+    expect(q(c.el, '[role="tablist"]')).toBeTruthy();
+    expect(q(c.el, '[role="tabpanel"]')).toBeTruthy();
+  });
+
+  it("supports arrow, Home and End keys and keeps the tab across hass updates", async () => {
+    const c = await mount({ slots: 3, registry: makeRegistry({ slots: 3 }), states: baseStates(3) });
+    const key = async (k: string) => {
+      q(c.el, '[role="tablist"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
+      await settle(c.el);
+    };
+    const selected = () =>
+      qa(c.el, '[role="tab"]').findIndex((t) => t.getAttribute("aria-selected") === "true");
+    await key("ArrowRight");
+    expect(selected()).toBe(1);
+    await key("End");
+    expect(selected()).toBe(2);
+    await key("ArrowRight");
+    expect(selected()).toBe(0);
+    await key("ArrowLeft");
+    expect(selected()).toBe(2);
+    await key("Home");
+    expect(selected()).toBe(0);
+    await key("End");
+    await c.push({ "switch.s1_notif": { state: "on", attributes: {} } });
+    expect(selected()).toBe(2);
+  });
+});
+
+describe("writes", () => {
+  it("does not write on keystrokes, only on blur", async () => {
+    const c = await mount();
+    const name = input(c.el, "Name");
+    await type(c.el, name, "Na");
+    await type(c.el, name, "Nat");
+    await type(c.el, name, "Natalie");
+    expect(c.callService).not.toHaveBeenCalled();
+    await blur(c.el, name);
+    expect(c.callService).toHaveBeenCalledTimes(1);
+    expect(c.callService).toHaveBeenCalledWith("text", "set_value", {
+      entity_id: "text.s1_name",
+      value: "Natalie",
+    });
+  });
+
+  it("commits on Enter", async () => {
+    const c = await mount();
+    const name = input(c.el, "Name");
+    await type(c.el, name, "Bob");
+    name.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_name", value: "Bob" });
+    // a following blur must not send it again
+    await blur(c.el, name);
+    expect(c.callService).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send unchanged values", async () => {
+    const c = await mount();
+    const name = input(c.el, "Name");
+    await type(c.el, name, "Nate");
+    await blur(c.el, name);
+    await blur(c.el, input(c.el, "PIN"));
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("does not send an invalid PIN, shows an error without the PIN in it", async () => {
+    const c = await mount();
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, "99x");
+    await blur(c.el, pin);
+    expect(c.callService).not.toHaveBeenCalled();
+    const err = q(c.el, ".err")!;
+    expect(err.textContent).toBeTruthy();
+    expect(err.textContent).not.toContain("99");
+  });
+
+  it("allows clearing the PIN with an empty value", async () => {
+    const c = await mount();
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, "");
+    await blur(c.el, pin);
+    expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_pin", value: "" });
+  });
+
+  it("restores the real value and shows an inline error when the service rejects", async () => {
+    const callService = vi.fn().mockRejectedValue(new Error(`bad pin ${FAKE_PIN}`));
+    const c = await mount({ callService });
+    const name = input(c.el, "Name");
+    await type(c.el, name, "Mallory");
+    await blur(c.el, name);
+    expect(callService).toHaveBeenCalledTimes(1);
+    expect(input(c.el, "Name").value).toBe("Nate");
+    const err = q(c.el, ".err")!;
+    expect(err.textContent).toContain("Couldn't save");
+    expect(err.textContent).not.toContain(FAKE_PIN);
+  });
+
+  it("a background state update does not overwrite what the user is typing", async () => {
+    const c = await mount();
+    const name = input(c.el, "Name");
+    await type(c.el, name, "Typing in progr");
+    await c.push({ "text.s1_name": { state: "Server value", attributes: { min: 0, max: 100 } } });
+    expect(input(c.el, "Name").value).toBe("Typing in progr");
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("switching tabs never carries an in-progress value into another slot", async () => {
+    const c = await mount();
+    await type(c.el, input(c.el, "Name"), "Half typed");
+    await type(c.el, input(c.el, "PIN"), "5555");
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    expect(input(c.el, "Name").value).toBe("");
+    expect(input(c.el, "PIN").value).toBe("");
+    await blur(c.el, input(c.el, "Name"));
+    await blur(c.el, input(c.el, "PIN"));
+    expect(c.callService).not.toHaveBeenCalled();
+    qa(c.el, '[role="tab"]')[0].click();
+    await settle(c.el);
+    expect(input(c.el, "Name").value).toBe("Nate");
+  });
+
+  it("switches use the normal services against the registry entity id", async () => {
+    const c = await mount();
+    const sw = qa(c.el, 'button[role="switch"]').find((b) => b.textContent!.includes("Notifications"))!;
+    sw.click();
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("switch", "turn_on", { entity_id: "switch.s1_notif" });
+    const enabled = qa(c.el, 'button[role="switch"]').find((b) => b.textContent!.includes("Enabled"))!;
+    expect(enabled.getAttribute("aria-checked")).toBe("true");
+    enabled.click();
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("switch", "turn_off", { entity_id: "switch.s1_enabled" });
+  });
+
+  it("uses renamed entity ids from the registry rather than guessing", async () => {
+    const registry = makeRegistry().map((r) =>
+      r.entity_id === "text.s1_name" ? { ...r, entity_id: "text.front_door_who" } : r,
+    );
+    const states = baseStates();
+    states["text.front_door_who"] = states["text.s1_name"];
+    delete states["text.s1_name"];
+    const c = await mount({ registry, states });
+    const name = input(c.el, "Name");
+    await type(c.el, name, "Zed");
+    await blur(c.el, name);
+    expect(c.callService).toHaveBeenCalledWith("text", "set_value", {
+      entity_id: "text.front_door_who",
+      value: "Zed",
+    });
+  });
+});
+
+describe("PIN masking", () => {
+  it("is masked by default and an eye toggle reveals it, remasking after 30s", async () => {
+    const c = await mount();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    expect(input(c.el, "PIN").type).toBe("password");
+    const eye = q<HTMLButtonElement>(c.el, 'button[aria-label="Show PIN"]')!;
+    eye.click();
+    await c.el.updateComplete;
+    expect(input(c.el, "PIN").type).toBe("text");
+    vi.advanceTimersByTime(REMASK_TIMEOUT_MS - 1);
+    await c.el.updateComplete;
+    expect(input(c.el, "PIN").type).toBe("text");
+    vi.advanceTimersByTime(2);
+    await c.el.updateComplete;
+    expect(input(c.el, "PIN").type).toBe("password");
+  });
+
+  it("remasks when the tab changes", async () => {
+    const c = await mount();
+    q<HTMLButtonElement>(c.el, 'button[aria-label="Show PIN"]')!.click();
+    await settle(c.el);
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    qa(c.el, '[role="tab"]')[0].click();
+    await settle(c.el);
+    expect(input(c.el, "PIN").type).toBe("password");
+  });
+
+  it("with hide_pins (mode=password) only admins can reveal", async () => {
+    const hidden = baseStates();
+    hidden["text.s1_pin"] = { state: FAKE_PIN, attributes: { mode: "password", min: 0, max: 100 } };
+    const nonAdmin = await mount({ states: hidden, admin: false });
+    expect(q(nonAdmin.el, 'button[aria-label="Show PIN"]')).toBeNull();
+    expect(input(nonAdmin.el, "PIN").type).toBe("password");
+    document.body.innerHTML = "";
+    const admin = await mount({ states: hidden, admin: true });
+    expect(q(admin.el, 'button[aria-label="Show PIN"]')).toBeTruthy();
+  });
+
+  it("never puts the PIN in text content or labels", async () => {
+    const c = await mount();
+    const html = c.el.shadowRoot!.innerHTML;
+    expect(html).not.toContain(FAKE_PIN);
+  });
+});
+
+describe("limits", () => {
+  it("hides limits turned off in config, without writing anything", async () => {
+    const c = await mount({
+      config: { show_uses: false, show_date_range: false, show_weekly_schedule: false },
+      states: { ...baseStates(), "switch.s1_week_enabled": { state: "off", attributes: {} } },
+    });
+    const text = c.el.shadowRoot!.textContent!;
+    expect(text).not.toContain("Number of uses");
+    expect(text).not.toContain("Date range");
+    expect(text).not.toContain("Weekly schedule");
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("hides a limit whose entities don't exist (no date range configured)", async () => {
+    const c = await mount({ registry: makeRegistry({ dateRange: false }) });
+    const text = c.el.shadowRoot!.textContent!;
+    expect(text).not.toContain("Date range");
+    expect(text).toContain("Number of uses");
+    expect(text).toContain("Weekly schedule");
+  });
+
+  it("collapses each limit to one switch until it's on", async () => {
+    const c = await mount();
+    qa(c.el, ".panel button.tab").length;
+    // slot 2: weekly off -> no day list
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    expect(q(c.el, '[aria-label="Weekly schedule"][role="list"]')).toBeNull();
+    expect(c.el.shadowRoot!.textContent).not.toContain("Uses remaining");
+  });
+
+  it("shows Monday-first weekly rows, All day vs hours, and the include/exclude wording", async () => {
+    const c = await mount();
+    const rows = qa(c.el, ".day[role='listitem']");
+    expect(rows).toHaveLength(7);
+    expect(rows[0].querySelector(".day-name")!.textContent).toBe("Mon");
+    expect(rows[0].textContent).toContain("All day");
+    expect(rows[1].querySelector(".hours > span")).toBeNull(); // Tuesday has hours
+    expect(input(c.el, "Tuesday start time").value).toBe("09:00");
+    expect(input(c.el, "Tuesday end time").value).toBe("17:00");
+    const select = q<HTMLSelectElement>(c.el, 'select[aria-label^="Tuesday"]')!;
+    expect(select.textContent).toContain("Only during these hours");
+    expect(select.textContent).toContain("Except during these hours");
+    select.value = "exclude";
+    select.dispatchEvent(new Event("change"));
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("switch", "turn_off", { entity_id: "switch.s1_d1_incl" });
+  });
+
+  it("limit hours / all day toggles limit_by_time", async () => {
+    const c = await mount();
+    const mon = qa(c.el, ".day[role='listitem']")[0];
+    mon.querySelector<HTMLButtonElement>("button.link")!.click();
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("switch", "turn_on", { entity_id: "switch.s1_d0_limit" });
+  });
+
+  it("commits a time on blur in HH:MM:SS and rejects empty times", async () => {
+    const c = await mount();
+    const end = input(c.el, "Tuesday end time");
+    await type(c.el, end, "18:30");
+    expect(c.callService).not.toHaveBeenCalled();
+    await blur(c.el, end);
+    expect(c.callService).toHaveBeenCalledWith("time", "set_value", {
+      entity_id: "time.s1_d1_end",
+      time: "18:30:00",
+    });
+    c.callService.mockClear();
+    const start = input(c.el, "Tuesday start time");
+    await type(c.el, start, "");
+    await blur(c.el, start);
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("warns plainly when a day limited by time has no times", async () => {
+    const states = baseStates();
+    states["time.s1_d1_end"] = { state: "unknown", attributes: {} };
+    const c = await mount({ states });
+    expect(q(c.el, ".warn")!.textContent).toContain("will not work");
+    expect(c.el.shadowRoot!.textContent).not.toMatch(/unavailable|unknown/i);
+  });
+
+  it("uses: number is validated against min/max before sending", async () => {
+    const states = baseStates();
+    states["switch.s1_count_enabled"] = { state: "on", attributes: {} };
+    states["number.s1_count"] = { state: "3.0", attributes: { min: 0, max: 100 } };
+    const c = await mount({ states });
+    const n = input(c.el, "Uses remaining");
+    expect(n.value).toBe("3");
+    await type(c.el, n, "500");
+    await blur(c.el, n);
+    expect(c.callService).not.toHaveBeenCalled();
+    await type(c.el, n, "7");
+    await blur(c.el, n);
+    expect(c.callService).toHaveBeenCalledWith("number", "set_value", {
+      entity_id: "number.s1_count",
+      value: 7,
+    });
+  });
+
+  it("date range is shown and written in the Home Assistant time zone, including DST", async () => {
+    const states = baseStates();
+    states["switch.s1_date_enabled"] = { state: "on", attributes: {} };
+    states["datetime.s1_date_start"] = { state: "2026-07-15T16:30:00+00:00", attributes: {} };
+    states["datetime.s1_date_end"] = { state: "2026-12-15T17:30:00+00:00", attributes: {} };
+    const c = await mount({ states, tz: "America/New_York" });
+    expect(input(c.el, "Starts").value).toBe("2026-07-15T12:30");
+    expect(input(c.el, "Ends").value).toBe("2026-12-15T12:30");
+    const start = input(c.el, "Starts");
+    await type(c.el, start, "2026-01-10T09:00");
+    await blur(c.el, start);
+    expect(c.callService).toHaveBeenCalledWith("datetime", "set_value", {
+      entity_id: "datetime.s1_date_start",
+      datetime: "2026-01-10T14:00:00Z",
+    });
+    c.callService.mockClear();
+    await type(c.el, input(c.el, "Ends"), "2026-03-08T02:30"); // skipped by DST
+    await blur(c.el, input(c.el, "Ends"));
+    expect(c.callService).not.toHaveBeenCalled();
+    expect(q(c.el, ".err")!.textContent).toContain("doesn't exist");
+  });
+
+  it("flags an incomplete date range", async () => {
+    const states = baseStates();
+    states["switch.s1_date_enabled"] = { state: "on", attributes: {} };
+    const c = await mount({ states });
+    expect(q(c.el, ".warn")!.textContent).toContain("will not work");
+  });
+});
+
+describe("unavailable entities and offline", () => {
+  it("disables controls and never shows 'unavailable'", async () => {
+    const states = baseStates();
+    states["text.s1_name"] = { state: "unavailable", attributes: {} };
+    states["sensor.s1_synced"] = { state: "unavailable", attributes: {} };
+    states["binary_sensor.s1_active"] = { state: "unavailable", attributes: {} };
+    states["switch.s1_notif"] = { state: "unavailable", attributes: {} };
+    const c = await mount({ states });
+    expect(input(c.el, "Name").disabled).toBe(true);
+    const notif = qa(c.el, 'button[role="switch"]').find((b) => b.textContent!.includes("Notifications"))!;
+    expect((notif as HTMLButtonElement).disabled).toBe(true);
+    expect(c.el.shadowRoot!.textContent).not.toMatch(/unavailable/i);
+  });
+
+  it("says once that the lock is offline", async () => {
+    const states = baseStates();
+    states["binary_sensor.lock_net"] = { state: "off", attributes: {} };
+    const c = await mount({ states });
+    const alerts = qa(c.el, '[role="alert"]').filter((a) => a.textContent!.includes("offline"));
+    expect(alerts).toHaveLength(1);
+  });
+
+  it("omits controls whose entities are missing", async () => {
+    const registry = makeRegistry().filter((r) => !r.entity_id.includes("s1_notif"));
+    const c = await mount({ registry });
+    expect(qa(c.el, 'button[role="switch"]').some((b) => b.textContent!.includes("Notifications"))).toBe(false);
+  });
+});
+
+describe("reset", () => {
+  it("needs an inline confirmation before pressing the button", async () => {
+    const c = await mount();
+    const reset = qa(c.el, "button").find((b) => b.textContent!.trim() === "Reset slot")!;
+    reset.click();
+    await settle(c.el);
+    expect(c.callService).not.toHaveBeenCalled();
+    qa(c.el, "button").find((b) => b.textContent!.trim() === "Cancel")!.click();
+    await settle(c.el);
+    expect(c.callService).not.toHaveBeenCalled();
+    qa(c.el, "button").find((b) => b.textContent!.trim() === "Reset slot")!.click();
+    await settle(c.el);
+    qa(c.el, "button").find((b) => b.textContent!.includes("Yes, reset"))!.click();
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("button", "press", { entity_id: "button.s1_reset" });
+  });
+});
+
+describe("review fixes", () => {
+  const dayRow = (c: Ctx, i: number) => qa(c.el, ".day[role='listitem']")[i];
+  const tueSelect = (c: Ctx) => q<HTMLSelectElement>(c.el, 'select[aria-label^="Tuesday"]')!;
+
+  it("warns on overnight hours per mode and says hours can't run past midnight", async () => {
+    const c = await mount();
+    await c.push({
+      "time.s1_d1_start": { state: "22:00:00", attributes: {} },
+      "time.s1_d1_end": { state: "06:00:00", attributes: {} },
+    });
+    expect(dayRow(c, 1).textContent).toMatch(/past midnight.*will not work/);
+    await c.push({ "switch.s1_d1_incl": { state: "off", attributes: {} } });
+    expect(dayRow(c, 1).textContent).toMatch(/past midnight.*no effect.*all day/);
+    await c.push({
+      "time.s1_d1_start": { state: "09:00:00", attributes: {} },
+      "time.s1_d1_end": { state: "09:00:00", attributes: {} },
+    });
+    expect(dayRow(c, 1).textContent).toMatch(/same.*no effect/);
+    await c.push({
+      "time.s1_d1_start": { state: "09:00:00", attributes: {} },
+      "time.s1_d1_end": { state: "17:00:00", attributes: {} },
+    });
+    expect(dayRow(c, 1).querySelector(".warn")).toBeNull();
+  });
+
+  it("select shows the real mode after a failed call", async () => {
+    const callService = vi.fn().mockRejectedValue(new Error("nope"));
+    const c = await mount({ callService });
+    expect(tueSelect(c).value).toBe("include");
+    tueSelect(c).value = "exclude";
+    tueSelect(c).dispatchEvent(new Event("change"));
+    await settle(c.el);
+    expect(callService).toHaveBeenCalledTimes(1);
+    expect(tueSelect(c).value).toBe("include");
+  });
+
+  it("select follows an external change after the user has used it", async () => {
+    const c = await mount();
+    tueSelect(c).value = "exclude";
+    tueSelect(c).dispatchEvent(new Event("change"));
+    await settle(c.el);
+    await c.push({ "switch.s1_d1_incl": { state: "off", attributes: {} } });
+    expect(tueSelect(c).value).toBe("exclude");
+    await c.push({ "switch.s1_d1_incl": { state: "on", attributes: {} } });
+    expect(tueSelect(c).value).toBe("include");
+    await c.push({ "switch.s1_d1_incl": { state: "off", attributes: {} } });
+    await c.push({ "switch.s1_d1_incl": { state: "on", attributes: {} } });
+    expect(tueSelect(c).value).toBe("include");
+  });
+
+  it("notes active limits that are hidden by config, even when all three are hidden", async () => {
+    const states = baseStates();
+    states["switch.s1_count_enabled"] = { state: "on", attributes: {} };
+    states["switch.s1_date_enabled"] = { state: "on", attributes: {} };
+    const all = await mount({
+      states,
+      config: { show_uses: false, show_date_range: false, show_weekly_schedule: false },
+    });
+    const note = all.el.shadowRoot!.textContent!;
+    expect(note).toMatch(/hidden on this card: Number of uses, Date range, Weekly schedule/);
+    expect(q(all.el, ".h3")).toBeNull();
+    document.body.innerHTML = "";
+    const one = await mount({ states, config: { show_uses: false } });
+    expect(one.el.shadowRoot!.textContent).toMatch(/hidden on this card: Number of uses\./);
+    expect(one.el.shadowRoot!.textContent).not.toMatch(/hidden on this card: Number of uses, /);
+    expect(q(one.el, ".h3")).toBeTruthy();
+  });
+
+  it("no hidden-limit note when the hidden limits are off or shown", async () => {
+    const off = await mount({
+      config: { show_uses: false, show_date_range: false, show_weekly_schedule: false },
+      states: { ...baseStates(), "switch.s1_week_enabled": { state: "off", attributes: {} } },
+    });
+    expect(off.el.shadowRoot!.textContent).not.toContain("hidden on this card");
+    document.body.innerHTML = "";
+    const shown = await mount();
+    expect(shown.el.shadowRoot!.textContent).not.toContain("hidden on this card");
+  });
+
+  it("shows the message of a plain {code, message} rejection from callWS", async () => {
+    const callWS = vi.fn().mockRejectedValue({ code: "unknown_command", message: "Not allowed here" });
+    const el = document.createElement("keymaster-lock-card") as KeymasterLockCard;
+    el.hass = { config: { time_zone: "UTC" }, states: {}, callService: vi.fn(), callWS } as unknown as HomeAssistant;
+    el.setConfig({ type: "x", lock_name: "Door" });
+    document.body.appendChild(el);
+    await settle(el);
+    expect(el.shadowRoot!.textContent).toContain("Not allowed here");
+  });
+
+  it("a plain-object failure loading a child slot shows its message", async () => {
+    (window as unknown as Record<string, unknown>).loadCardHelpers = async () => {
+      throw { code: "x", message: "helpers broke" };
+    };
+    const c = await mount({ child: true });
+    expect(c.el.shadowRoot!.textContent).toContain("helpers broke");
+    delete (window as unknown as Record<string, unknown>).loadCardHelpers;
+  });
+
+  it("typing during a settle clears that settle's timer so it can't end a later one early", async () => {
+    const c = await mount();
+    const name = input(c.el, "Name");
+    await type(c.el, name, "Bob");
+    await blur(c.el, name);
+    const internal = c.el as unknown as { _settle: Map<string, { timer: unknown }> };
+    expect(internal._settle.has("text.s1_name")).toBe(true);
+    const spy = vi.spyOn(globalThis, "clearTimeout");
+    await type(c.el, input(c.el, "Name"), "Bobby");
+    expect(spy).toHaveBeenCalled();
+    expect(internal._settle.has("text.s1_name")).toBe(false);
+    spy.mockRestore();
+  });
+});
+
+describe("child locks", () => {
+  it("keeps tabs but renders the backend section for the selected slot, with hass passed on", async () => {
+    const created: Array<HTMLElement & { hass?: unknown; cfg?: unknown }> = [];
+    (window as unknown as Record<string, unknown>).loadCardHelpers = async () => ({
+      createCardElement: (cfg: object) => {
+        const e = document.createElement("div") as HTMLElement & { hass?: unknown; cfg?: unknown };
+        e.className = "fake-section";
+        e.cfg = cfg;
+        created.push(e);
+        return e;
+      },
+    });
+    const c = await mount({ child: true });
+    expect(qa(c.el, '[role="tab"]')).toHaveLength(2);
+    expect(created).toHaveLength(1);
+    expect(q(c.el, ".fake-section")).toBeTruthy();
+    expect(q(c.el, 'input[aria-label="Name"]')).toBeNull();
+    expect(c.callWS).toHaveBeenCalledWith({
+      type: "keymaster/get_section_config",
+      config_entry_id: ENTRY,
+      slot_num: 1,
+    });
+    await c.push({ "switch.s1_notif": { state: "on", attributes: {} } });
+    expect(created[0].hass).toBe(c.hass);
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    expect(created).toHaveLength(2);
+    delete (window as unknown as Record<string, unknown>).loadCardHelpers;
+  });
+});
+
+beforeEach(() => {
+  document.body.innerHTML = "";
+});

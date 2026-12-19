@@ -1,0 +1,444 @@
+/**
+ * Pure helpers for the keymaster-lock-card: entity mapping, state helpers,
+ * input validation and "is this limit complete" checks. No DOM, no hass.
+ */
+import { slugify } from "./slugify";
+
+export const DAY_NAMES = [
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+  "Sunday",
+] as const;
+
+/** The subset of an entity registry entry we use. */
+export interface RegistryEntry {
+  entity_id: string;
+  platform?: string;
+  config_entry_id?: string | null;
+  unique_id?: string;
+  disabled_by?: string | null;
+}
+
+export interface StateLike {
+  state: string;
+  attributes: Record<string, unknown>;
+}
+
+export type StateMap = Record<string, StateLike | undefined>;
+
+export interface DayEntities {
+  allowed?: string;
+  limitByTime?: string;
+  includeExclude?: string;
+  start?: string;
+  end?: string;
+}
+
+export interface SlotEntities {
+  slot: number;
+  name?: string;
+  pin?: string;
+  enabled?: string;
+  notifications?: string;
+  active?: string;
+  lastUsed?: string;
+  synced?: string;
+  overrideParent?: string;
+  reset?: string;
+  countEnabled?: string;
+  count?: string;
+  dateEnabled?: string;
+  dateStart?: string;
+  dateEnd?: string;
+  weekEnabled?: string;
+  days: DayEntities[];
+}
+
+export interface LockEntities {
+  connected?: string;
+  slots: Map<number, SlotEntities>;
+  isChild: boolean;
+}
+
+/** Home Assistant's unique_id suffix for a keymaster property. */
+export function propSlug(prop: string): string {
+  return slugify(prop, "_");
+}
+
+export function uniqueIdFor(entryId: string, prop: string): string {
+  return `${entryId}_${propSlug(prop)}`;
+}
+
+/**
+ * Map keymaster properties to entity IDs using the entity registry only.
+ * Entity IDs are never derived from names because users rename them.
+ * Entries disabled in the registry are skipped.
+ */
+export function resolveEntities(
+  registry: RegistryEntry[],
+  entryId: string,
+  slotStart: number,
+  slotCount: number,
+): LockEntities {
+  const byUniqueId = new Map<string, string>();
+  for (const e of registry) {
+    if (
+      e.platform === "keymaster" &&
+      e.config_entry_id === entryId &&
+      !e.disabled_by &&
+      e.unique_id
+    ) {
+      byUniqueId.set(e.unique_id, e.entity_id);
+    }
+  }
+  const find = (prop: string): string | undefined =>
+    byUniqueId.get(uniqueIdFor(entryId, prop));
+
+  const slots = new Map<number, SlotEntities>();
+  let isChild = false;
+  for (let slot = slotStart; slot < slotStart + slotCount; slot++) {
+    const p = `code_slots:${slot}`;
+    const days: DayEntities[] = DAY_NAMES.map((_, i) => {
+      const d = `${p}.accesslimit_day_of_week:${i}`;
+      return {
+        allowed: find(`switch.${d}.dow_enabled`),
+        limitByTime: find(`switch.${d}.limit_by_time`),
+        includeExclude: find(`switch.${d}.include_exclude`),
+        start: find(`time.${d}.time_start`),
+        end: find(`time.${d}.time_end`),
+      };
+    });
+    const entities: SlotEntities = {
+      slot,
+      name: find(`text.${p}.name`),
+      pin: find(`text.${p}.pin`),
+      enabled: find(`switch.${p}.enabled`),
+      notifications: find(`switch.${p}.notifications`),
+      active: find(`binary_sensor.${p}.active`),
+      lastUsed: find(`event.${p}.last_used`),
+      synced: find(`sensor.${p}.synced`),
+      overrideParent: find(`switch.${p}.override_parent`),
+      reset: find(`button.${p}.reset`),
+      countEnabled: find(`switch.${p}.accesslimit_count_enabled`),
+      count: find(`number.${p}.accesslimit_count`),
+      dateEnabled: find(`switch.${p}.accesslimit_date_range_enabled`),
+      dateStart: find(`datetime.${p}.accesslimit_date_range_start`),
+      dateEnd: find(`datetime.${p}.accesslimit_date_range_end`),
+      weekEnabled: find(`switch.${p}.accesslimit_day_of_week_enabled`),
+      days,
+    };
+    if (entities.overrideParent) {
+      isChild = true;
+    }
+    slots.set(slot, entities);
+  }
+  return { connected: find("binary_sensor.connected"), slots, isChild };
+}
+
+/** Which limits to show: config flag AND the entities exist. */
+export interface LimitVisibility {
+  uses: boolean;
+  dateRange: boolean;
+  weekly: boolean;
+}
+
+export interface LimitFlags {
+  show_uses?: boolean;
+  show_date_range?: boolean;
+  show_weekly_schedule?: boolean;
+}
+
+export function limitVisibility(
+  slot: SlotEntities,
+  flags: LimitFlags,
+): LimitVisibility {
+  return {
+    uses:
+      flags.show_uses !== false && !!slot.countEnabled && !!slot.count,
+    dateRange:
+      flags.show_date_range !== false &&
+      !!slot.dateEnabled &&
+      !!slot.dateStart &&
+      !!slot.dateEnd,
+    weekly:
+      flags.show_weekly_schedule !== false &&
+      !!slot.weekEnabled &&
+      slot.days.some((d) => !!d.allowed),
+  };
+}
+
+/* ---------------------------- state helpers ---------------------------- */
+
+export function isUsable(s: StateLike | undefined): s is StateLike {
+  return !!s && s.state !== "unavailable" && s.state !== "unknown";
+}
+
+export function isOn(s: StateLike | undefined): boolean {
+  return !!s && s.state === "on";
+}
+
+/** The state's value, or "" when missing/unavailable/unknown. */
+export function valueOf(s: StateLike | undefined): string {
+  return isUsable(s) ? s.state : "";
+}
+
+/** Normalise "9:00", "09:00" or "09:00:00" to "HH:MM:SS"; "" if invalid. */
+export function normalizeTime(value: string): string {
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(value.trim());
+  if (!m) {
+    return "";
+  }
+  const h = Number(m[1]);
+  const mi = Number(m[2]);
+  const s = m[3] ? Number(m[3]) : 0;
+  if (h > 23 || mi > 59 || s > 59) {
+    return "";
+  }
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(h)}:${p(mi)}:${p(s)}`;
+}
+
+/** "HH:MM" for an <input type="time">. */
+export function timeForInput(state: StateLike | undefined): string {
+  const t = normalizeTime(valueOf(state));
+  return t ? t.slice(0, 5) : "";
+}
+
+/* ------------------------------ validation ------------------------------ */
+
+export type Validation = { ok: true; value: string } | { ok: false; error: string };
+
+function numAttr(s: StateLike | undefined, key: string): number | undefined {
+  const v = s?.attributes?.[key];
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function patternOk(s: StateLike | undefined, value: string): boolean {
+  const pattern = s?.attributes?.pattern;
+  if (typeof pattern !== "string" || !pattern) {
+    return true;
+  }
+  try {
+    return new RegExp(`^(?:${pattern})$`).test(value);
+  } catch {
+    return true;
+  }
+}
+
+/** Slot name: free text within the entity's min/max/pattern. Empty clears it. */
+export function validateName(value: string, entity: StateLike | undefined): Validation {
+  const v = value.trim();
+  const min = numAttr(entity, "min") ?? 0;
+  const max = numAttr(entity, "max") ?? 100;
+  if (v.length > max) {
+    return { ok: false, error: `Name can be at most ${max} characters.` };
+  }
+  if (v.length > 0 && v.length < min) {
+    return { ok: false, error: `Name needs at least ${min} characters.` };
+  }
+  if (!patternOk(entity, v)) {
+    return { ok: false, error: "Name is not in an accepted format." };
+  }
+  return { ok: true, value: v };
+}
+
+export const MIN_PIN_LENGTH = 4;
+
+/**
+ * PIN rules mirror text.py: digits only, at least 4 long, or empty to clear
+ * the code from the lock. Never echoes the PIN back in the message.
+ */
+export function validatePin(value: string, entity: StateLike | undefined): Validation {
+  const v = value.trim();
+  if (v === "") {
+    return { ok: true, value: "" };
+  }
+  if (!/^\d+$/.test(v)) {
+    return { ok: false, error: "PIN must be digits only." };
+  }
+  if (v.length < MIN_PIN_LENGTH) {
+    return { ok: false, error: `PIN must be at least ${MIN_PIN_LENGTH} digits.` };
+  }
+  const min = numAttr(entity, "min") ?? 0;
+  const max = numAttr(entity, "max") ?? 100;
+  if (v.length < min) {
+    return { ok: false, error: `PIN must be at least ${min} digits.` };
+  }
+  if (v.length > max) {
+    return { ok: false, error: `PIN must be at most ${max} digits.` };
+  }
+  if (!patternOk(entity, v)) {
+    return { ok: false, error: "PIN is not in an accepted format." };
+  }
+  return { ok: true, value: v };
+}
+
+/** Whole number within the entity's min/max (number.py: 0-100 uses). */
+export function validateCount(value: string, entity: StateLike | undefined): Validation {
+  const v = value.trim();
+  if (v === "" || !/^-?\d+$/.test(v)) {
+    return { ok: false, error: "Enter a whole number." };
+  }
+  const n = Number(v);
+  const min = numAttr(entity, "min") ?? 0;
+  const max = numAttr(entity, "max") ?? 100;
+  if (n < min || n > max) {
+    return { ok: false, error: `Enter a number from ${min} to ${max}.` };
+  }
+  return { ok: true, value: String(n) };
+}
+
+export function validateTime(value: string): Validation {
+  const t = normalizeTime(value);
+  return t ? { ok: true, value: t } : { ok: false, error: "Enter a valid time." };
+}
+
+/* ------------------------ "limit on but incomplete" ----------------------- */
+/*
+ * These mirror KeymasterCoordinator._is_slot_active (coordinator.py):
+ *  - uses: on and remaining is not a whole number > 0   -> slot inactive
+ *  - date range: on and start or end missing            -> slot inactive
+ *  - weekly: a day that is allowed + "limit by time" with start or end
+ *    missing is inactive that day for BOTH include and exclude modes.
+ */
+
+export function usesIssue(
+  countEnabled: StateLike | undefined,
+  count: StateLike | undefined,
+): string | undefined {
+  if (!isOn(countEnabled)) {
+    return undefined;
+  }
+  const raw = valueOf(count);
+  const n = raw === "" ? NaN : Number(raw);
+  if (!Number.isFinite(n)) {
+    return "No number of uses is set, so this code will not work. Enter how many uses are left.";
+  }
+  if (n <= 0) {
+    return "No uses are left, so this code will not work. Enter a number above 0 to enable it again.";
+  }
+  return undefined;
+}
+
+export function dateRangeIssue(
+  enabled: StateLike | undefined,
+  start: StateLike | undefined,
+  end: StateLike | undefined,
+): string | undefined {
+  if (!isOn(enabled)) {
+    return undefined;
+  }
+  const s = valueOf(start);
+  const e = valueOf(end);
+  if (!s || !e) {
+    return "Both a start and an end are needed. Until they are set, this code will not work.";
+  }
+  if (Date.parse(e) < Date.parse(s)) {
+    return "The end is before the start, so this code will not work.";
+  }
+  return undefined;
+}
+
+export function dayHoursIssue(
+  day: DayEntities,
+  states: StateMap,
+): string | undefined {
+  if (!day.allowed || !isOn(states[day.allowed])) {
+    return undefined;
+  }
+  if (!day.limitByTime || !isOn(states[day.limitByTime])) {
+    return undefined;
+  }
+  const s = valueOf(day.start ? states[day.start] : undefined);
+  const e = valueOf(day.end ? states[day.end] : undefined);
+  if (!s || !e) {
+    return "Set a start and end time. Until then this code will not work on this day.";
+  }
+  // The coordinator compares times within a single day only (it never wraps
+  // past midnight), so an end before the start (or equal to it) matters.
+  const start = normalizeTime(s);
+  const end = normalizeTime(e);
+  if (!start || !end) {
+    return undefined;
+  }
+  const exclude = !!day.includeExclude && states[day.includeExclude]?.state === "off";
+  if (start > end) {
+    return exclude
+      ? "The end is earlier than the start. Hours can't run past midnight, so this exclusion has no effect and the code works all day."
+      : "The end is earlier than the start. Hours can't run past midnight, so this code will not work on this day.";
+  }
+  if (start === end) {
+    return exclude
+      ? "The start and end are the same, so this exclusion has no effect and the code works all day."
+      : "The start and end are the same, so this code will not work on this day.";
+  }
+  return undefined;
+}
+
+/** Limits hidden by the card config whose switch is still ON. */
+export function hiddenActiveLimits(
+  slot: SlotEntities,
+  flags: LimitFlags,
+  states: StateMap,
+): string[] {
+  const out: string[] = [];
+  if (flags.show_uses === false && isOn(slot.countEnabled ? states[slot.countEnabled] : undefined)) {
+    out.push("Number of uses");
+  }
+  if (
+    flags.show_date_range === false &&
+    isOn(slot.dateEnabled ? states[slot.dateEnabled] : undefined)
+  ) {
+    out.push("Date range");
+  }
+  if (
+    flags.show_weekly_schedule === false &&
+    isOn(slot.weekEnabled ? states[slot.weekEnabled] : undefined)
+  ) {
+    out.push("Weekly schedule");
+  }
+  return out;
+}
+
+export function noDaysAllowed(days: DayEntities[], states: StateMap): boolean {
+  const known = days.filter((d) => !!d.allowed);
+  return (
+    known.length > 0 &&
+    known.every((d) => {
+      const s = states[d.allowed!];
+      return isUsable(s) && s.state === "off";
+    })
+  );
+}
+
+/* ------------------------------- lock-level ------------------------------ */
+
+/** True when the whole lock is offline (not just a child slot). */
+export function lockOffline(lock: LockEntities, states: StateMap): boolean {
+  if (lock.connected) {
+    const c = states[lock.connected];
+    if (c && c.state === "off") {
+      return true;
+    }
+  }
+  if (lock.isChild) {
+    return false;
+  }
+  const enabledIds = [...lock.slots.values()]
+    .map((s) => s.enabled)
+    .filter((id): id is string => !!id);
+  return (
+    enabledIds.length > 0 &&
+    enabledIds.every((id) => states[id]?.state === "unavailable")
+  );
+}
+
+/** Tab label: the slot name, or the number when there is none. */
+export function tabLabel(slot: SlotEntities, states: StateMap): string {
+  const name = slot.name ? valueOf(states[slot.name]).trim() : "";
+  return name || String(slot.slot);
+}

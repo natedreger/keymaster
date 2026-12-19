@@ -9,3 +9,5 @@ metadata:
 
 **Why:** The owner asked for this shortcut on 2026-12-19.
 **How to apply:** The share must be mounted. Home Assistant must be restarted to load the change, and the owner does that. Files removed from the repo stay on the share; the script lists them.
+
+Keymaster adds its own sidebar page (admins only), so no dashboard has to be set up by hand. The owner asked for this on 2026-12-19, to match their TuneIn integration.

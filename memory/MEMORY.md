@@ -1,2 +1,2 @@
-- [GitHub issue sync](github-issue-sync.md) — fork has issues disabled; never sync to upstream
+- [GitHub issue sync](github-issue-sync.md) — sync to the fork with -R; never to upstream
 - [Home Assistant deploy](home-assistant-deploy.md) — "deploy" copies to the live share; the owner restarts HA

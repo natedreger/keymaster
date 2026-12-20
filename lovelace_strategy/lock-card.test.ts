@@ -764,6 +764,26 @@ describe("limits", () => {
     expect(c.el.shadowRoot!.textContent).not.toMatch(/unavailable|unknown/i);
   });
 
+  it("shows the sync status in words with the raw value in the title", async () => {
+    const states = baseStates();
+    states["sensor.s1_synced"] = { state: "Disconnected", attributes: {} };
+    states["switch.s1_enabled"] = { state: "off", attributes: {} };
+    const c = await mount({ states });
+    const dd = qa(c.el, ".facts dd").find((d) => d.textContent?.includes("Not on the lock"))!;
+    expect(dd.textContent!.trim()).toBe("Not on the lock: turned off");
+    expect(dd.getAttribute("title")).toBe("Sync sensor: Disconnected");
+  });
+
+  it("shows the sync status in the Settings table", async () => {
+    const states = baseStates();
+    states["sensor.s1_synced"] = { state: "Out of Sync", attributes: {} };
+    const c = await mount({ states, callApi: flowApi() });
+    await openSettings(c);
+    const td = q(c.el, '.slots tbody tr td[data-label="Sync"]')!;
+    expect(td.textContent!.trim()).toBe("Doesn't match the lock, retrying");
+    expect(td.getAttribute("title")).toBe("Sync sensor: Out of Sync");
+  });
+
   it("uses: number is validated against min/max before sending", async () => {
     const states = baseStates();
     states["switch.s1_count_enabled"] = { state: "on", attributes: {} };
@@ -1205,7 +1225,11 @@ describe("settings tab", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0].textContent).toContain("Nate");
     expect(rows[0].textContent).toContain("Yes");
-    expect(rows[0].textContent).toContain("Synced");
+    expect(rows[0].textContent).toContain("On the lock");
+    expect(rows[0].textContent).not.toContain("Synced");
+    expect(rows[0].querySelector('td[data-label="Sync"]')!.getAttribute("title")).toBe(
+      "Sync sensor: Synced",
+    );
     expect(c.el.shadowRoot!.textContent).not.toContain(FAKE_PIN);
     qa<HTMLButtonElement>(c.el, ".slot-link")[1].click();
     await settle(c.el);

@@ -17,6 +17,7 @@ import {
   pinClashes,
   propSlug,
   resolveEntities,
+  syncStatus,
   tabLabel,
   uniqueIdFor,
   usesIssue,
@@ -345,5 +346,171 @@ describe("generatePin", () => {
     expect(generatePin(5, ["37151"], fixed)).toBeUndefined();
     i = 0;
     expect(generatePin(5, [], fixed)).toBe("48261");
+  });
+});
+
+describe("syncStatus", () => {
+  const day = (n: number) => ({
+    allowed: `d${n}_allowed`,
+    limitByTime: `d${n}_lim`,
+    includeExclude: `d${n}_inc`,
+    start: `d${n}_start`,
+    end: `d${n}_end`,
+  });
+  const slot: SlotEntities = {
+    slot: 1,
+    pin: "pin",
+    enabled: "en",
+    synced: "sync",
+    countEnabled: "ce",
+    count: "cnt",
+    dateEnabled: "de",
+    dateStart: "ds",
+    dateEnd: "dend",
+    weekEnabled: "we",
+    days: [0, 1, 2, 3, 4, 5, 6].map(day),
+  };
+  const make = (over: Record<string, string> = {}): StateMap => {
+    const base: Record<string, string> = {
+      sync: "Disconnected",
+      pin: "1234",
+      en: "on",
+      ce: "off",
+      cnt: "3",
+      de: "off",
+      we: "off",
+    };
+    return Object.fromEntries(
+      Object.entries({ ...base, ...over }).map(([k, v]) => [k, st(v)]),
+    );
+  };
+  const NOW = new Date("2026-06-03T15:00:00Z"); // Wednesday
+  const text = (over: Record<string, string> = {}, now = NOW, tz = "UTC") =>
+    syncStatus(slot, make(over), now, tz).text;
+
+  it("maps the plain values", () => {
+    const t = (v: string) => syncStatus(slot, make({ sync: v }), NOW, "UTC");
+    expect(t("Synced")).toEqual({ text: "On the lock", raw: "Synced" });
+    expect(t("Adding").text).toBe("Adding to the lock…");
+    expect(t("Deleting").text).toBe("Removing from the lock…");
+    expect(t("Out of Sync").text).toBe("Doesn't match the lock, retrying");
+    expect(t("Weird")).toEqual({ text: "Weird", raw: "Weird" });
+  });
+
+  it("shows a dash when the sensor is missing, unknown or unavailable", () => {
+    expect(syncStatus({ ...slot, synced: undefined }, {}, NOW, "UTC")).toEqual({ text: "—", raw: "" });
+    expect(text({ sync: "unknown" })).toBe("—");
+    expect(text({ sync: "unavailable" })).toBe("—");
+    expect(syncStatus(slot, {}, NOW, "UTC").text).toBe("—");
+  });
+
+  it("says not added yet when nothing explains Disconnected", () => {
+    expect(text()).toBe("Not on the lock: not added yet");
+  });
+
+  it("explains an empty PIN but not a hidden one", () => {
+    expect(text({ pin: "" })).toBe("Not on the lock: no PIN");
+    expect(text({ pin: "unknown" })).toBe("Not on the lock: no PIN");
+    expect(text({ pin: "[REDACTED]" })).toBe("Not on the lock: not added yet");
+    expect(text({ pin: "****" })).toBe("Not on the lock: not added yet");
+  });
+
+  it("explains a disabled slot", () => {
+    expect(text({ en: "off" })).toBe("Not on the lock: turned off");
+  });
+
+  it("explains used-up codes", () => {
+    expect(text({ ce: "on", cnt: "0" })).toBe("Not on the lock: no uses left");
+    expect(text({ ce: "on", cnt: "unknown" })).toBe("Not on the lock: no uses left");
+    expect(text({ ce: "on", cnt: "abc" })).toBe("Not on the lock: no uses left");
+    expect(text({ ce: "on", cnt: "2.0" })).toBe("Not on the lock: not added yet");
+    expect(text({ ce: "off", cnt: "0" })).toBe("Not on the lock: not added yet");
+  });
+
+  it("explains dates", () => {
+    const on = { de: "on" };
+    const range = { ds: "2026-06-01T00:00:00+00:00", dend: "2026-06-30T00:00:00+00:00" };
+    expect(text({ ...on, ...range })).toBe("Not on the lock: not added yet");
+    expect(text({ ...on, ds: "2026-07-01T00:00:00+00:00", dend: "2026-07-02T00:00:00+00:00" })).toBe(
+      "Not on the lock: outside its dates",
+    );
+    expect(text({ ...on, ds: "2026-05-01T00:00:00+00:00", dend: "2026-05-02T00:00:00+00:00" })).toBe(
+      "Not on the lock: outside its dates",
+    );
+    expect(text({ ...on, ds: "unknown", dend: range.dend })).toBe("Not on the lock: outside its dates");
+    expect(text({ ...on, ds: range.ds })).toBe("Not on the lock: outside its dates");
+  });
+
+  it("explains weekly schedule days", () => {
+    // 2026-06-03 is a Wednesday = index 2
+    expect(text({ we: "on", d2_allowed: "off" })).toBe("Not on the lock: not allowed today");
+    expect(text({ we: "on", d2_allowed: "on" })).toBe("Not on the lock: not added yet");
+    expect(text({ we: "on", d1_allowed: "off", d2_allowed: "on" })).toBe(
+      "Not on the lock: not added yet",
+    );
+    expect(text({ we: "off", d2_allowed: "off" })).toBe("Not on the lock: not added yet");
+  });
+
+  it("explains hours, include and exclude, inclusive of the ends", () => {
+    const inc = { we: "on", d2_allowed: "on", d2_lim: "on", d2_inc: "on", d2_start: "09:00:00", d2_end: "17:00:00" };
+    expect(text(inc)).toBe("Not on the lock: not added yet"); // 15:00 is inside 09-17
+    expect(text({ ...inc, d2_start: "16:00:00", d2_end: "18:00:00" })).toBe(
+      "Not on the lock: outside its hours",
+    );
+    expect(text({ ...inc, d2_inc: "off" })).toBe("Not on the lock: outside its hours");
+    expect(text({ ...inc, d2_inc: "off", d2_start: "16:00:00", d2_end: "18:00:00" })).toBe(
+      "Not on the lock: not added yet",
+    );
+  });
+
+  it("uses the lock's time zone for the day and the time", () => {
+    const hours = { we: "on", d2_allowed: "on", d2_lim: "on", d2_start: "09:00:00", d2_end: "17:00:00" };
+    const at = new Date("2026-06-03T20:00:00Z"); // 20:00 UTC, 16:00 New York
+    expect(text({ ...hours, d2_inc: "on" }, at, "UTC")).toBe("Not on the lock: outside its hours");
+    expect(text({ ...hours, d2_inc: "on" }, at, "America/New_York")).toBe(
+      "Not on the lock: not added yet",
+    );
+    expect(text({ ...hours, d2_inc: "off" }, at, "America/New_York")).toBe(
+      "Not on the lock: outside its hours",
+    );
+    expect(text({ ...hours, d2_inc: "off" }, at, "UTC")).toBe("Not on the lock: not added yet");
+    // 02:00 UTC Thursday is still Wednesday evening in New York
+    const late = new Date("2026-06-04T02:00:00Z");
+    expect(text({ we: "on", d2_allowed: "off" }, late, "America/New_York")).toBe(
+      "Not on the lock: not allowed today",
+    );
+    expect(text({ we: "on", d2_allowed: "off" }, late, "UTC")).toBe("Not on the lock: not added yet");
+    // ends are inclusive
+    const edge = new Date("2026-06-03T17:00:00Z");
+    expect(text({ ...hours, d2_inc: "on" }, edge, "UTC")).toBe("Not on the lock: not added yet");
+    expect(text({ ...hours, d2_inc: "off" }, edge, "UTC")).toBe("Not on the lock: outside its hours");
+  });
+
+  it("treats missing hours as outside", () => {
+    expect(text({ we: "on", d2_allowed: "on", d2_lim: "on", d2_inc: "on" })).toBe(
+      "Not on the lock: outside its hours",
+    );
+    expect(text({ we: "on", d2_allowed: "on", d2_lim: "on", d2_inc: "off", d2_start: "09:00:00" })).toBe(
+      "Not on the lock: outside its hours",
+    );
+  });
+
+  it("reports the first reason in the coordinator's order", () => {
+    const all = {
+      pin: "",
+      en: "off",
+      ce: "on",
+      cnt: "0",
+      de: "on",
+      ds: "2020-01-01T00:00:00+00:00",
+      dend: "2020-01-02T00:00:00+00:00",
+      we: "on",
+      d2_allowed: "off",
+    };
+    expect(text(all)).toContain("no PIN");
+    expect(text({ ...all, pin: "1234" })).toContain("turned off");
+    expect(text({ ...all, pin: "1234", en: "on" })).toContain("no uses left");
+    expect(text({ ...all, pin: "1234", en: "on", ce: "off" })).toContain("outside its dates");
+    expect(text({ ...all, pin: "1234", en: "on", ce: "off", de: "off" })).toContain("not allowed today");
   });
 });

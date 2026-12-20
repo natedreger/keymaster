@@ -32,7 +32,7 @@ import {
   noDaysAllowed,
   pinClashes,
   resolveEntities,
-  syncText,
+  syncStatus,
   tabLabel,
   timeForInput,
   usesIssue,
@@ -585,6 +585,15 @@ export class KeymasterLockCard extends LitElement {
 
   private get _states(): StateMap {
     return (this.hass?.states ?? {}) as unknown as StateMap;
+  }
+
+  private _syncText(slot: SlotEntities): string {
+    return syncStatus(slot, this._states, new Date(), this._tz).text;
+  }
+
+  private _syncTitle(slot: SlotEntities): string {
+    const { raw } = syncStatus(slot, this._states, new Date(), this._tz);
+    return raw ? `Sync sensor: ${raw}` : "Sync sensor: none";
   }
 
   private get _tz(): string {
@@ -1696,7 +1705,6 @@ export class KeymasterLockCard extends LitElement {
     );
     const active = this._st(slot.active);
     const lastUsed = this._st(slot.lastUsed);
-    const synced = this._st(slot.synced);
     const pinState = this._st(slot.pin);
     const pinHidden = pinState?.attributes?.mode === "password";
     const canReveal = !pinHidden || this._isAdmin;
@@ -1754,7 +1762,7 @@ export class KeymasterLockCard extends LitElement {
         <dl class="facts">
           <div><dt>Active now</dt><dd>${activeText(active)}</dd></div>
           <div><dt>Last used</dt><dd>${lastUsedText(lastUsed, this._tz, this.hass?.locale?.language)}</dd></div>
-          <div><dt>Sync</dt><dd>${syncText(synced)}</dd></div>
+          <div><dt>Sync</dt><dd title=${this._syncTitle(slot)}>${this._syncText(slot)}</dd></div>
         </dl>
       </div>
       ${vis.uses || vis.dateRange || vis.weekly || hidden.length
@@ -1909,7 +1917,7 @@ export class KeymasterLockCard extends LitElement {
                     ${this._tableClash(s)}
                   </th>
                   <td data-label="Active">${activeText(this._st(s.active))}</td>
-                  <td data-label="Sync">${syncText(this._st(s.synced))}</td>
+                  <td data-label="Sync" title=${this._syncTitle(s)}>${this._syncText(s)}</td>
                   <td data-label="Last used">
                     ${lastUsedText(this._st(s.lastUsed), this._tz, locale)}
                   </td>

@@ -12,7 +12,7 @@ import {
 } from "./config-form";
 import { ConfigFlowSession } from "./config-flow-session";
 import { HomeAssistant } from "./ha_type_stubs";
-import { activeText, lastUsedText, syncText, validateMinutes } from "./lock-card-model";
+import { activeText, lastUsedText, validateMinutes } from "./lock-card-model";
 import { badgeEntities, notifyScript, notifyWarning, timerText } from "./lock-settings-model";
 
 describe("badgeEntities", () => {
@@ -65,7 +65,6 @@ describe("shared slot text and minutes", () => {
     expect(activeText(st("on"))).toBe("Yes");
     expect(activeText(st("off"))).toBe("No");
     expect(activeText(undefined)).toBe("—");
-    expect(syncText(undefined)).toBe("—");
     expect(lastUsedText(undefined, "UTC")).toBeTruthy();
   });
   it("validates minutes 1-1440", () => {

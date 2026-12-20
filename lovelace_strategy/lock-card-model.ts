@@ -3,7 +3,7 @@
  * input validation and "is this limit complete" checks. No DOM, no hass.
  */
 import { slugify } from "./slugify";
-import { formatInZone } from "./zoned-time";
+import { formatInZone, isValidTimeZone } from "./zoned-time";
 
 export const DAY_NAMES = [
   "Monday",
@@ -488,9 +488,130 @@ export function activeText(active: StateLike | undefined): string {
   return isUsable(active) ? (active.state === "on" ? "Yes" : "No") : "—";
 }
 
-/** Sync status as reported by the slot's sensor; "—" when there is none. */
-export function syncText(synced: StateLike | undefined): string {
-  return valueOf(synced) || "—";
+export interface SyncStatus {
+  /** What the card shows. */
+  text: string;
+  /** The sync sensor's own value, for a tooltip ("" when there is none). */
+  raw: string;
+}
+
+const WEEKDAY_INDEX: Record<string, number> = {
+  Mon: 0,
+  Tue: 1,
+  Wed: 2,
+  Thu: 3,
+  Fri: 4,
+  Sat: 5,
+  Sun: 6,
+};
+
+/** Weekday (Monday = 0) and "HH:MM:SS" of an instant in a time zone. */
+function zonedDayAndTime(
+  now: Date,
+  tz: string,
+): { day: number; time: string } | undefined {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+      ...(isValidTimeZone(tz) ? { timeZone: tz } : {}),
+    }).formatToParts(now);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    const day = WEEKDAY_INDEX[get("weekday")];
+    const time = normalizeTime(`${get("hour")}:${get("minute")}:${get("second")}`);
+    return day === undefined || !time ? undefined : { day, time };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Why a slot's code is not on the lock, in the order the coordinator checks
+ * (`_is_slot_active`). "" when nothing explains it (the code is just not added yet).
+ */
+export function notOnLockReason(
+  slot: SlotEntities,
+  states: StateMap,
+  now: Date,
+  tz: string,
+): string {
+  const st = (id: string | undefined) => (id ? states[id] : undefined);
+  // A hidden PIN ("[REDACTED]", "****") is still a PIN; only an empty one counts.
+  if (slot.pin && !valueOf(st(slot.pin)).trim()) {
+    return "no PIN";
+  }
+  if (slot.enabled && st(slot.enabled)?.state === "off") {
+    return "turned off";
+  }
+  if (slot.countEnabled && isOn(st(slot.countEnabled))) {
+    const raw = valueOf(st(slot.count)).trim();
+    const n = raw === "" ? NaN : Number(raw);
+    if (!Number.isFinite(n) || n <= 0) {
+      return "no uses left";
+    }
+  }
+  if (slot.dateEnabled && isOn(st(slot.dateEnabled))) {
+    const a = Date.parse(valueOf(st(slot.dateStart)));
+    const b = Date.parse(valueOf(st(slot.dateEnd)));
+    const t = now.getTime();
+    if (Number.isNaN(a) || Number.isNaN(b) || t < a || t > b) {
+      return "outside its dates";
+    }
+  }
+  if (slot.weekEnabled && isOn(st(slot.weekEnabled))) {
+    const zt = zonedDayAndTime(now, tz);
+    const day = zt ? slot.days[zt.day] : undefined;
+    if (zt && day) {
+      if (day.allowed && st(day.allowed)?.state === "off") {
+        return "not allowed today";
+      }
+      if (day.limitByTime && isOn(st(day.limitByTime))) {
+        const start = normalizeTime(valueOf(st(day.start)));
+        const end = normalizeTime(valueOf(st(day.end)));
+        const include = !day.includeExclude || st(day.includeExclude)?.state !== "off";
+        const inside = !!start && !!end && start <= zt.time && zt.time <= end;
+        if (!start || !end || (include ? !inside : inside)) {
+          return "outside its hours";
+        }
+      }
+    }
+  }
+  return "";
+}
+
+/**
+ * A slot's sync sensor in plain words, plus the sensor's own value. The sensor
+ * itself is unchanged (automations use it); "Disconnected" only means the code
+ * is not on the lock, so say that and why.
+ */
+export function syncStatus(
+  slot: SlotEntities,
+  states: StateMap,
+  now: Date,
+  tz: string,
+): SyncStatus {
+  const raw = valueOf(slot.synced ? states[slot.synced] : undefined);
+  switch (raw) {
+    case "":
+      return { text: "—", raw };
+    case "Synced":
+      return { text: "On the lock", raw };
+    case "Adding":
+      return { text: "Adding to the lock…", raw };
+    case "Deleting":
+      return { text: "Removing from the lock…", raw };
+    case "Out of Sync":
+      return { text: "Doesn't match the lock, retrying", raw };
+    case "Disconnected": {
+      const why = notOnLockReason(slot, states, now, tz) || "not added yet";
+      return { text: `Not on the lock: ${why}`, raw };
+    }
+    default:
+      return { text: raw, raw };
+  }
 }
 
 /** When a code was last used, in the given time zone. */

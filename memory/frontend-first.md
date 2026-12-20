@@ -11,3 +11,5 @@ The owner finds Keymaster's setup UI hard to use but says the back end works fin
 **How to apply:** Don't change Python as part of UI work; record back-end needs in ISSUES.md instead. The built `www/generated/keymaster.js` belongs in the front-end commit. The fork is public, so never commit the owner's screenshots, which can show PINs.
 
 The card's tab for lock-wide controls and configuration is called "Settings", with a gear icon. The owner rejected "Lock" as its name on 2026-12-20. They asked to see a mockup before it was built.
+
+Reset lock must warn clearly before it runs; the owner asked for this on 2026-12-20. The warning is on the card only: pressing the `Reset Lock` button entity elsewhere still resets at once.

@@ -1213,18 +1213,129 @@ describe("settings tab", () => {
     expect(q(c.el, '[role="tabpanel"]')!.getAttribute("aria-labelledby")).toBe("tab-2");
   });
 
-  it("resets the lock only after the inline confirmation", async () => {
+  const tick = async (c: Ctx, on = true) => {
+    const box = q<HTMLInputElement>(c.el, ".ack input")!;
+    box.checked = on;
+    box.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle(c.el);
+  };
+  const dialogReset = (c: Ctx) =>
+    qa<HTMLButtonElement>(c.el, ".reset-panel .reset-actions button").find(
+      (b) => b.textContent!.trim() === "Reset lock",
+    )!;
+
+  it("resets the lock only after the warning panel and the tick", async () => {
     const c = await mount({ lockProps: LOCK_PROPS, callApi: flowApi() });
     await openSettings(c);
     button(c.el, "Reset lock")!.click();
     await settle(c.el);
     expect(c.callService).not.toHaveBeenCalled();
-    expect(textOf(c.el)).toContain(
-      "Reset Front Door? This clears every name, PIN and limit, and turns off auto lock and notifications.",
-    );
-    button(c.el, "Yes, reset")!.click();
+    const panel = q(c.el, '.reset-panel[role="alertdialog"]')!;
+    expect(panel.getAttribute("aria-labelledby")).toBe("reset-title");
+    expect(panel.getAttribute("aria-describedby")).toBe("reset-body");
+    const t = textOf(c.el);
+    expect(t).toContain("Reset Front Door?");
+    expect(t).toContain("This can't be undone.");
+    expect(t).toContain("All 2 code slots are cleared: names, PINs, schedules and limits.");
+    expect(t).toContain("PINs are removed from the lock itself, so those codes stop opening the door.");
+    expect(t).toContain("Auto lock, its delays and retry are turned off or cleared.");
+    expect(t).toContain("Lock and door notifications are turned off.");
+    expect(t).toContain("Locks that use this one as their parent lose the shared codes too.");
+    expect(t).toContain("The lock's configuration is kept.");
+    expect(t).toContain("In use now: Nate");
+    expect(t).not.toContain(FAKE_PIN);
+    expect(c.el.shadowRoot!.activeElement?.id).toBe("reset-cancel");
+    expect(dialogReset(c).disabled).toBe(true);
+    await tick(c);
+    expect(dialogReset(c).disabled).toBe(false);
+    dialogReset(c).click();
     await settle(c.el);
+    expect(c.callService).toHaveBeenCalledTimes(1);
     expect(c.callService).toHaveBeenCalledWith("button", "press", { entity_id: "button.reset_all" });
+    expect(q(c.el, ".reset-panel")).toBeNull();
+  });
+
+  it("says 'The code slot' for one slot and drops the door wording without a door switch", async () => {
+    const props = LOCK_PROPS.filter((p) => p[1] !== "switch.door_notif");
+    const c = await mount({ slots: 1, registry: makeRegistry({ slots: 1 }), states: baseStates(1), lockProps: props, callApi: flowApi() });
+    await openSettings(c);
+    button(c.el, "Reset lock")!.click();
+    await settle(c.el);
+    expect(textOf(c.el)).toContain("The code slot is cleared: name, PIN, schedule and limits.");
+    expect(textOf(c.el)).toContain("Lock notifications are turned off.");
+    expect(textOf(c.el)).not.toContain("door notifications");
+  });
+
+  it("sends one press on a double click", async () => {
+    let release!: () => void;
+    const callService = vi.fn(() => new Promise<void>((r) => (release = r)));
+    const c = await mount({ lockProps: LOCK_PROPS, callApi: flowApi(), callService });
+    await openSettings(c);
+    button(c.el, "Reset lock")!.click();
+    await settle(c.el);
+    await tick(c);
+    const b = dialogReset(c);
+    b.click();
+    b.click();
+    await settle(c.el);
+    expect(callService).toHaveBeenCalledTimes(1);
+    expect(dialogReset(c).disabled).toBe(true);
+    expect(button(c.el, "Cancel")!.disabled).toBe(true);
+    release();
+    await settle(c.el);
+  });
+
+  it("Cancel and Escape send nothing, return focus, and the tick is cleared on reopen", async () => {
+    const c = await mount({ lockProps: LOCK_PROPS, callApi: flowApi() });
+    await openSettings(c);
+    button(c.el, "Reset lock")!.click();
+    await settle(c.el);
+    await tick(c);
+    button(c.el, "Cancel")!.click();
+    await settle(c.el);
+    expect(q(c.el, ".reset-panel")).toBeNull();
+    expect(c.el.shadowRoot!.activeElement?.id).toBe("reset-open");
+    button(c.el, "Reset lock")!.click();
+    await settle(c.el);
+    expect(q<HTMLInputElement>(c.el, ".ack input")!.checked).toBe(false);
+    expect(dialogReset(c).disabled).toBe(true);
+    q(c.el, ".reset-panel")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle(c.el);
+    expect(q(c.el, ".reset-panel")).toBeNull();
+    expect(c.el.shadowRoot!.activeElement?.id).toBe("reset-open");
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("keeps the panel open with the error when the reset fails, and closes on success", async () => {
+    const callService = vi.fn().mockRejectedValueOnce(new Error(`bad ${FAKE_PIN}`)).mockResolvedValue(undefined);
+    const c = await mount({ lockProps: LOCK_PROPS, callApi: flowApi(), callService });
+    await openSettings(c);
+    button(c.el, "Reset lock")!.click();
+    await settle(c.el);
+    await tick(c);
+    dialogReset(c).click();
+    await settle(c.el);
+    expect(q(c.el, ".reset-panel")).toBeTruthy();
+    expect(textOf(c.el)).toContain("Couldn't save that change");
+    expect(textOf(c.el)).not.toContain(FAKE_PIN);
+    dialogReset(c).click();
+    await settle(c.el);
+    expect(q(c.el, ".reset-panel")).toBeNull();
+  });
+
+  it("discards typed drafts so they are not written after the reset", async () => {
+    const c = await mount({ lockProps: LOCK_PROPS, callApi: flowApi() });
+    await openSettings(c);
+    await type(c.el, input(c.el, "Daytime delay (minutes)"), "30"); // typed, never blurred
+    button(c.el, "Reset lock")!.click();
+    await settle(c.el);
+    await tick(c);
+    dialogReset(c).click();
+    await settle(c.el);
+    expect(c.callService.mock.calls.map((x) => x[0] + "." + x[1])).toEqual(["button.press"]);
+    slotTabs(c.el)[0].click(); // leaving flushes drafts: nothing may be left to send
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledTimes(1);
   });
 
   it("omits the reset button when the entity does not exist", async () => {

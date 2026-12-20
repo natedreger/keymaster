@@ -168,6 +168,7 @@ export class KeymasterLockCard extends LitElement {
     _revealed: { state: true },
     _confirmReset: { state: true },
     _confirmLockReset: { state: true },
+    _resetAck: { state: true },
     _view: { state: true },
     _leaveTarget: { state: true },
     _cfgOpen: { state: true },
@@ -198,6 +199,8 @@ export class KeymasterLockCard extends LitElement {
   private _revealed = false;
   private _confirmReset = false;
   private _confirmLockReset = false;
+  /** The "I understand" tick of the Reset lock panel; cleared every time it opens. */
+  private _resetAck = false;
   /** Which tab is showing: a code slot (the default) or Settings. */
   private _view: "slot" | "settings" = "slot";
   /** Set while the "unsaved configuration" prompt waits for an answer. */
@@ -819,15 +822,56 @@ export class KeymasterLockCard extends LitElement {
   }
 
   private async _pressReset(entityId: string | undefined, which: "slot" | "lock"): Promise<void> {
-    if (!entityId) {
-      return;
+    if (!entityId || this._busy[entityId]) {
+      return; // no press, or one is already in flight (a double click)
+    }
+    if (which === "lock") {
+      // Typed values must not be written after the reset and bring old data back.
+      // (A draft already sent was sent by its blur, before this click, so the
+      // reset that follows clears it.) Settle holds are dropped too.
+      this._discardDrafts();
+      if (await this._service("button", "press", entityId)) {
+        this._confirmLockReset = false;
+        this._resetAck = false;
+      }
+      return; // on failure the panel stays open with the field error
     }
     await this._service("button", "press", entityId);
-    if (which === "lock") {
-      this._confirmLockReset = false;
-    } else {
-      this._confirmReset = false;
+    this._confirmReset = false;
+  }
+
+  private _discardDrafts(): void {
+    for (const { timer } of this._settle.values()) {
+      clearTimeout(timer);
     }
+    this._settle.clear();
+    this._drafts = {};
+    this._draftInfo.clear();
+    this._errors = {};
+  }
+
+  private async _openLockReset(): Promise<void> {
+    this._resetAck = false;
+    this._confirmLockReset = true;
+    await this.updateComplete;
+    const panel = this.renderRoot.querySelector<HTMLElement>(".reset-panel");
+    panel?.scrollIntoView?.({ block: "nearest" });
+    this.renderRoot.querySelector<HTMLElement>("#reset-cancel")?.focus();
+  }
+
+  private async _cancelLockReset(): Promise<void> {
+    if (this._resetBusy()) {
+      return;
+    }
+    this._confirmLockReset = false;
+    this._resetAck = false;
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLElement>("#reset-open")?.focus();
+  }
+
+  private _resetBusy(): boolean {
+    const id = this._lock?.resetLock;
+    return !!id && !!this._busy[id];
   }
 
   /**
@@ -1573,31 +1617,86 @@ export class KeymasterLockCard extends LitElement {
   }
 
   private _renderLockReset(lock: LockEntities, title: string) {
-    const disabled = !this._writable(lock.resetLock);
+    const writable = this._writable(lock.resetLock);
+    const busy = this._resetBusy();
+    const count = lock.slots.size;
+    const names = [...lock.slots.values()]
+      .map((sl) => valueOf(this._st(sl.name)).trim())
+      .filter((n) => n !== "");
+    const hasDoor = !!(lock.doorNotifications && this._st(lock.doorNotifications));
     return html`<div class="section reset">
       ${this._confirmLockReset
-        ? html`<div class="confirm" role="alertdialog" aria-label="Confirm reset lock">
-            <span
-              >Reset ${title}? This clears every name, PIN and limit, and turns off auto lock and
-              notifications.</span
-            >
-            <button
-              type="button"
-              class="btn danger"
-              ?disabled=${disabled}
-              @click=${() => void this._pressReset(lock.resetLock, "lock")}
-            >
-              Yes, reset
-            </button>
-            <button type="button" class="btn" @click=${() => (this._confirmLockReset = false)}>
-              Cancel
-            </button>
+        ? html`<div
+            class="reset-panel"
+            role="alertdialog"
+            aria-labelledby="reset-title"
+            aria-describedby="reset-body"
+            @keydown=${(e: KeyboardEvent) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                void this._cancelLockReset();
+              }
+            }}
+          >
+            <h3 class="reset-title" id="reset-title">
+              <span aria-hidden="true">⚠</span> Reset ${title}?
+            </h3>
+            <div id="reset-body">
+              <p>This can't be undone.</p>
+              <ul>
+                <li>
+                  ${count === 1
+                    ? "The code slot is cleared: name, PIN, schedule and limits."
+                    : `All ${count} code slots are cleared: names, PINs, schedules and limits.`}
+                </li>
+                <li>PINs are removed from the lock itself, so those codes stop opening the door.</li>
+                <li>Auto lock, its delays and retry are turned off or cleared.</li>
+                <li>
+                  ${hasDoor
+                    ? "Lock and door notifications are turned off."
+                    : "Lock notifications are turned off."}
+                </li>
+                <li>Locks that use this one as their parent lose the shared codes too.</li>
+              </ul>
+              ${names.length ? html`<p class="in-use">In use now: ${names.join(", ")}</p>` : nothing}
+              <p>The lock's configuration is kept.</p>
+            </div>
+            <label class="ack">
+              <input
+                type="checkbox"
+                .checked=${live(this._resetAck)}
+                ?disabled=${busy}
+                @change=${(e: Event) => (this._resetAck = (e.target as HTMLInputElement).checked)}
+              />
+              <span>I understand this clears every code on this lock</span>
+            </label>
+            <div class="reset-actions">
+              <button
+                type="button"
+                class="btn danger"
+                ?disabled=${!writable || !this._resetAck || busy}
+                @click=${() => void this._pressReset(lock.resetLock, "lock")}
+              >
+                Reset lock
+              </button>
+              <button
+                type="button"
+                class="btn"
+                id="reset-cancel"
+                ?disabled=${busy}
+                @click=${() => void this._cancelLockReset()}
+              >
+                Cancel
+              </button>
+            </div>
           </div>`
         : html`<button
             type="button"
+            id="reset-open"
             class="btn danger-outline"
-            ?disabled=${disabled}
-            @click=${() => (this._confirmLockReset = true)}
+            ?disabled=${!writable}
+            @click=${() => void this._openLockReset()}
           >
             Reset lock
           </button>`}
@@ -2193,6 +2292,45 @@ export class KeymasterLockCard extends LitElement {
       display: flex;
       flex-direction: column;
       align-items: flex-end;
+    }
+    .reset-panel {
+      align-self: stretch;
+      box-sizing: border-box;
+      width: 100%;
+      text-align: left;
+      padding: 12px;
+      border: 1px solid var(--error-color, #db4437);
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--error-color, #db4437) 8%, transparent);
+      overflow-wrap: anywhere;
+    }
+    .reset-title {
+      margin: 0 0 8px;
+      font-size: var(--ha-font-size-l, 16px);
+      font-weight: 600;
+    }
+    .reset-panel p {
+      margin: 4px 0;
+    }
+    .reset-panel ul {
+      margin: 4px 0;
+      padding-left: 20px;
+    }
+    .ack {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      margin: 10px 0;
+      text-align: left;
+    }
+    .ack input {
+      flex: none;
+      margin-top: 3px;
+    }
+    .reset-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
     }
     .confirm {
       display: flex;

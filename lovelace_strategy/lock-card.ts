@@ -12,6 +12,7 @@ import {
 } from "./ha_type_stubs";
 import {
   DAY_NAMES,
+  DEFAULT_GENERATED_PIN_LENGTH,
   LockEntities,
   RegistryEntry,
   SlotEntities,
@@ -21,6 +22,7 @@ import {
   activeText,
   dateRangeIssue,
   dayHoursIssue,
+  generatePin,
   hiddenActiveLimits,
   isOn,
   isUsable,
@@ -70,6 +72,13 @@ const EYE_PATH =
   "M12,9A3,3 0 0,0 9,12A3,3 0 0,0 12,15A3,3 0 0,0 15,12A3,3 0 0,0 12,9M12,17A5,5 0 0,1 7,12A5,5 0 0,1 12,7A5,5 0 0,1 17,12A5,5 0 0,1 12,17M12,4.5C7,4.5 2.73,7.61 1,12C2.73,16.39 7,19.5 12,19.5C17,19.5 21.27,16.39 23,12C21.27,7.61 17,4.5 12,4.5Z";
 const EYE_OFF_PATH =
   "M11.83,9L15,12.16C15,12.11 15,12.05 15,12A3,3 0 0,0 12,9C11.94,9 11.89,9 11.83,9M7.53,9.8L9.08,11.35C9.03,11.56 9,11.77 9,12A3,3 0 0,0 12,15C12.22,15 12.44,14.97 12.65,14.92L14.2,16.47C13.53,16.8 12.79,17 12,17A5,5 0 0,1 7,12C7,11.21 7.2,10.47 7.53,9.8M2,4.27L4.28,6.55L4.73,7C3.08,8.3 1.78,10 1,12C2.73,16.39 7,19.5 12,19.5C13.55,19.5 15.03,19.2 16.38,18.66L16.81,19.08L19.73,22L21,20.73L3.27,3M12,7A5,5 0 0,1 17,12C17,12.64 16.87,13.26 16.64,13.82L19.57,16.75C21.07,15.5 22.27,13.86 23,12C21.27,7.61 17,4.5 12,4.5C10.6,4.5 9.26,4.75 8,5.2L10.17,7.35C10.74,7.13 11.35,7 12,7Z";
+const DICE_PATH =
+  "M5,3H19A2,2 0 0,1 21,5V19A2,2 0 0,1 19,21H5A2,2 0 0,1 3,19V5A2,2 0 0,1 5,3M7.5,6A1.5,1.5 0 0,0 6,7.5A1.5,1.5 0 0,0 7.5,9A1.5,1.5 0 0,0 9,7.5A1.5,1.5 0 0,0 7.5,6M16.5,15A1.5,1.5 0 0,0 15,16.5A1.5,1.5 0 0,0 16.5,18A1.5,1.5 0 0,0 18,16.5A1.5,1.5 0 0,0 16.5,15M12,10.5A1.5,1.5 0 0,0 10.5,12A1.5,1.5 0 0,0 12,13.5A1.5,1.5 0 0,0 13.5,12A1.5,1.5 0 0,0 12,10.5M16.5,6A1.5,1.5 0 0,0 15,7.5A1.5,1.5 0 0,0 16.5,9A1.5,1.5 0 0,0 18,7.5A1.5,1.5 0 0,0 16.5,6M7.5,15A1.5,1.5 0 0,0 6,16.5A1.5,1.5 0 0,0 7.5,18A1.5,1.5 0 0,0 9,16.5A1.5,1.5 0 0,0 7.5,15Z";
+function diceIcon() {
+  return html`<svg class="eye" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+    ${svg`<path fill="currentColor" d=${DICE_PATH}></path>`}
+  </svg>`;
+}
 function gearIcon() {
   return html`<svg class="gear" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
     ${svg`<path fill="currentColor" d=${GEAR_PATH}></path>`}
@@ -228,6 +237,12 @@ export class KeymasterLockCard extends LitElement {
   private _failedSlots: number[] = [];
   /** Which field kind and slot each draft belongs to, recorded when typed. */
   private _draftInfo = new Map<string, { kind: string; slot: number }>();
+  /**
+   * PIN fields whose draft was generated and not yet touched (entity id → the
+   * generated value). It counts only while the draft still equals that value,
+   * so typing, Discard or a send ends it without any cleanup.
+   */
+  private _generated = new Map<string, string>();
   /** PIN fields held back for a same-keys warning (entity id → message, no PIN text). */
   private _held: Record<string, string> = {};
   /** Same-keys PINs the user chose to save anyway (entity id → exact value approved). */
@@ -293,6 +308,7 @@ export class KeymasterLockCard extends LitElement {
     this._flushDrafts({ refuseInvalid: false, alert: false });
     this._drafts = {};
     this._draftInfo.clear();
+    this._generated.clear();
     this._clearPinHolds();
     for (const { timer } of this._settle.values()) {
       clearTimeout(timer);
@@ -315,6 +331,7 @@ export class KeymasterLockCard extends LitElement {
     this._badges = {};
     this._failedSlots = [];
     this._draftInfo.clear();
+    this._generated.clear();
     this._status = "idle";
     this._loadError = "";
     this._meta = undefined;
@@ -644,8 +661,45 @@ export class KeymasterLockCard extends LitElement {
       this._remask();
       return;
     }
+    this._reveal();
+  }
+
+  private _reveal(): void {
+    if (this._remaskTimer !== undefined) {
+      clearTimeout(this._remaskTimer);
+    }
     this._revealed = true;
     this._remaskTimer = setTimeout(() => this._remask(), REMASK_TIMEOUT_MS);
+  }
+
+  private _isGenerated(id: string | undefined): boolean {
+    return !!id && this._generated.has(id) && this._drafts[id] === this._generated.get(id);
+  }
+
+  /**
+   * Put a freshly generated PIN in the field's draft and show it. Nothing is
+   * sent: the user chooses Save or Discard. The length follows an existing
+   * all-digit saved PIN of 4+ digits, since some locks want same-length codes.
+   */
+  private _generatePin(slot: SlotEntities): void {
+    const id = slot.pin;
+    if (!id || !this._writable(id) || this._settle.has(id)) {
+      return;
+    }
+    const saved = this._effectivePin(slot);
+    const length = /^\d{4,}$/.test(saved) ? saved.length : DEFAULT_GENERATED_PIN_LENGTH;
+    const others = this._otherPins(slot.slot).map((o) => o.pin);
+    const pin = generatePin(length, [...others, saved]);
+    if (pin === undefined) {
+      this._setError(id, "Couldn't generate a PIN. Try again, or type one.");
+      return;
+    }
+    this._draftInfo.set(id, { kind: "pin", slot: this._tabId });
+    this._clearPinHold(id);
+    this._setError(id);
+    this._generated.set(id, pin);
+    this._setDraft(id, pin);
+    this._reveal();
   }
 
   /** Call a service; on rejection show an inline error and report false. */
@@ -699,6 +753,7 @@ export class KeymasterLockCard extends LitElement {
       clearTimeout(pending.timer);
       this._settle.delete(entityId);
     }
+    this._generated.delete(entityId); // typing makes it an ordinary draft again
     this._draftInfo.set(entityId, { kind, slot: this._tabId });
     this._clearPinHold(entityId); // editing withdraws any warning and approval
     this._setDraft(entityId, (ev.target as HTMLInputElement).value);
@@ -890,7 +945,7 @@ export class KeymasterLockCard extends LitElement {
     const accepted: Array<{ slot: number; pin: string }> = [];
     for (const id of Object.keys(this._drafts)) {
       const info = this._draftInfo.get(id);
-      if (info?.kind !== "pin") {
+      if (info?.kind !== "pin" || this._isGenerated(id)) {
         continue;
       }
       const j = this._judge(id, "pin", accepted);
@@ -942,6 +997,7 @@ export class KeymasterLockCard extends LitElement {
       return;
     }
     this._clearPinHold(entityId);
+    this._generated.delete(entityId);
     this._notePinSent(entityId, kind, j.value);
     const slot = this._draftInfo.get(entityId)?.slot ?? this._tabId;
     const gen = this._loadId;
@@ -980,6 +1036,13 @@ export class KeymasterLockCard extends LitElement {
     for (const id of Object.keys(this._drafts)) {
       const info = this._draftInfo.get(id);
       if (!info) {
+        continue;
+      }
+      if (this._isGenerated(id)) {
+        // Never sent without Save: an untouched generated PIN is dropped on leaving.
+        this._generated.delete(id);
+        this._setDraft(id);
+        this._draftInfo.delete(id);
         continue;
       }
       const j = this._judge(id, info.kind, accepted);
@@ -1051,6 +1114,7 @@ export class KeymasterLockCard extends LitElement {
     this._settle.clear();
     this._drafts = {};
     this._draftInfo.clear();
+    this._generated.clear();
     this._clearPinHolds();
     this._pinSent.clear();
     this._errors = {};
@@ -1120,6 +1184,7 @@ export class KeymasterLockCard extends LitElement {
     this._failedSlots = this._failedSlots.filter((n) => n !== (target === "settings" ? SETTINGS_TAB : target));
     this._drafts = {};
     this._draftInfo.clear();
+    this._generated.clear();
     this._clearPinHolds();
     this._errors = {};
     this._confirmReset = false;
@@ -1472,10 +1537,31 @@ export class KeymasterLockCard extends LitElement {
     return nothing;
   }
 
+  /** The row under the field while a generated PIN waits for Save or Discard. */
+  private _renderGenerated(slot: SlotEntities) {
+    const id = slot.pin;
+    if (!id || !this._isGenerated(id) || this._errors[id] || this._held[id]) {
+      return nothing;
+    }
+    if (this._busy[id] || this._settle.has(id)) {
+      return nothing;
+    }
+    return html`<div class="gen" role="status">
+      <span class="gen-text">New PIN, not saved yet.</span>
+      <span class="hold-actions">
+        <button type="button" class="btn" @click=${() => void this._commit(id, "pin")}>Save</button>
+        <button type="button" class="btn" @click=${() => this._discardPin(id)}>Discard</button>
+      </span>
+    </div>`;
+  }
+
   /** "Not saved yet" while a typed value is unsent, "Saving…" while it is on its way. */
   private _saveState(id: string | undefined) {
     if (!id || this._errors[id] || this._held[id]) {
       return nothing;
+    }
+    if (this._isGenerated(id) && !this._busy[id] && !this._settle.has(id)) {
+      return nothing; // the generated-PIN row says it
     }
     if (this._busy[id] || this._settle.has(id)) {
       return html`<div class="pending" role="status">Saving…</div>`;
@@ -1547,7 +1633,12 @@ export class KeymasterLockCard extends LitElement {
       .value=${live(shown)}
       ?disabled=${!this._writable(id)}
       @input=${(e: Event) => this._onInput(id, kind, e)}
-      @blur=${() => void this._commit(id, kind)}
+      @blur=${() => {
+        // A generated PIN waits for Save or Discard; blurring alone must not send it.
+        if (!this._isGenerated(id)) {
+          void this._commit(id, kind);
+        }
+      }}
       @keydown=${(e: KeyboardEvent) => this._onKey(id, kind, e)}
     />`;
   }
@@ -1638,11 +1729,21 @@ export class KeymasterLockCard extends LitElement {
                     @click=${() => this._toggleReveal(pinState)}
                   >
                     ${eyeIcon(this._revealed)}
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label="Generate PIN"
+                    title="Generate PIN"
+                    ?disabled=${!this._writable(slot.pin) || this._settle.has(slot.pin)}
+                    @click=${() => this._generatePin(slot)}
+                  >
+                    ${diceIcon()}
                   </button>`
                 : nothing}
             </div>
             <div class="hint">Digits only, at least 4. Leave empty to clear the code.</div>
-            ${this._saveState(slot.pin)}${this._fieldError(slot.pin)}${this._renderPinHold(slot)}${this._renderSavedClash(slot)}
+            ${this._renderGenerated(slot)}${this._saveState(slot.pin)}${this._fieldError(slot.pin)}${this._renderPinHold(slot)}${this._renderSavedClash(slot)}
           </div>
         </div>
         <div class="switches">
@@ -2370,6 +2471,18 @@ export class KeymasterLockCard extends LitElement {
       color: var(--primary-text-color);
       background: color-mix(in srgb, var(--warning-color, #ffa600) 20%, transparent);
       border-left: 3px solid var(--warning-color, #ffa600);
+    }
+    .gen {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 12px;
+      margin-top: 6px;
+      font-size: var(--ha-font-size-s, 12px);
+      color: var(--secondary-text-color);
+    }
+    .gen .hold-actions {
+      margin-top: 0;
     }
     .hold-actions {
       display: flex;

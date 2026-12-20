@@ -6,7 +6,9 @@ import {
   StateMap,
   dateRangeIssue,
   dayHoursIssue,
+  generatePin,
   hiddenActiveLimits,
+  isWeakPin,
   keySequence,
   limitVisibility,
   lockOffline,
@@ -281,5 +283,67 @@ describe("paired-digit keypad helpers", () => {
     expect(pinClashes("", 9, others)).toEqual({ exact: [], sameKeys: [] });
     expect(pinClashes("****", 9, others)).toEqual({ exact: [], sameKeys: [] });
     expect(pinClashes("1234", 9, others)).toEqual({ exact: [], sameKeys: [] });
+  });
+});
+
+describe("isWeakPin", () => {
+  it("flags one-key, digit-run and key-run PINs", () => {
+    for (const w of ["11111", "12121", "1212", "00000", "12345", "54321", "23456", "13579", "24680", "97531"]) {
+      expect(isWeakPin(w), w).toBe(true);
+    }
+  });
+  it("accepts other PINs and ignores non-digits", () => {
+    for (const ok of ["48261", "13590", "1359", "10293"]) {
+      expect(isWeakPin(ok), ok).toBe(false);
+    }
+    expect(isWeakPin("")).toBe(false);
+    expect(isWeakPin("****")).toBe(false);
+  });
+});
+
+describe("generatePin", () => {
+  /** A deterministic random source: a repeatable sequence in [0, 1). */
+  const seeded = (seed: number) => () => {
+    seed = (seed * 1664525 + 1013904223) % 4294967296;
+    return seed / 4294967296;
+  };
+
+  it("makes a digit string of the requested length", () => {
+    for (const len of [4, 5, 8]) {
+      expect(generatePin(len, [], seeded(len))).toMatch(new RegExp(`^\\d{${len}}$`));
+    }
+  });
+
+  it("works with the real random source", () => {
+    expect(generatePin(5, [])).toMatch(/^\d{5}$/);
+  });
+
+  it("never clashes with or presses the same keys as the others, and is never weak", () => {
+    const others = ["48261", "", "unknown", "****", "90817"];
+    const taken = others.map(keySequence);
+    const rnd = seeded(7);
+    for (let i = 0; i < 300; i++) {
+      const pin = generatePin(5, others, rnd)!;
+      expect(pin).toBeDefined();
+      expect(others).not.toContain(pin);
+      expect(taken).not.toContain(keySequence(pin));
+      expect(isWeakPin(pin)).toBe(false);
+    }
+  });
+
+  it("returns undefined when it cannot find one", () => {
+    expect(generatePin(5, [], () => 0)).toBeUndefined(); // 00000 is weak
+    expect(generatePin(5, ["48261"], () => 0.5)).toBeUndefined(); // 55555 is weak
+    expect(generatePin(3, [], seeded(1))).toBeUndefined(); // too short
+  });
+
+  it("returns undefined when the only candidate shares keys with another PIN", () => {
+    // Always yields 48261 (digits 4,8,2,6,1), whose keys match another slot's 37151.
+    const digits = [4, 8, 2, 6, 1];
+    let i = 0;
+    const fixed = () => (digits[i++ % 5] + 0.5) / 10;
+    expect(generatePin(5, ["37151"], fixed)).toBeUndefined();
+    i = 0;
+    expect(generatePin(5, [], fixed)).toBe("48261");
   });
 });

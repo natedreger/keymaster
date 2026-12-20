@@ -7,7 +7,7 @@ import {
   REMASK_TIMEOUT_MS,
   reloadTiming,
 } from "./lock-card";
-import { DAY_NAMES, RegistryEntry, uniqueIdFor } from "./lock-card-model";
+import { DAY_NAMES, RegistryEntry, keySequence, uniqueIdFor } from "./lock-card-model";
 
 if (!customElements.get("keymaster-lock-card")) {
   customElements.define("keymaster-lock-card", KeymasterLockCard);
@@ -2039,5 +2039,158 @@ describe("duplicate and same-key PINs", () => {
     expect(q(c.el, ".warn")).toBeNull();
     await openSettings(c);
     expect(qa(c.el, ".clash")).toHaveLength(0);
+  });
+});
+
+describe("PIN generator", () => {
+  const pinStates = (): Record<string, St> => {
+    const s = baseStates(3);
+    s["text.s2_pin"] = { state: "3715", attributes: { min: 0, max: 100, mode: "text" } };
+    return s;
+  };
+  const gen = (el: KeymasterLockCard) => q<HTMLButtonElement>(el, 'button[aria-label="Generate PIN"]')!;
+  const pinCalls = (c: Ctx) => c.callService.mock.calls.filter((a) => a[2]?.entity_id === "text.s1_pin");
+
+  it("has a Generate button next to the eye, disabled when not writable", async () => {
+    const c = await mount();
+    expect(gen(c.el)).toBeTruthy();
+    expect(gen(c.el).getAttribute("title")).toBe("Generate PIN");
+    expect(gen(c.el).disabled).toBe(false);
+    await c.push({ "text.s1_pin": { state: "unavailable", attributes: {} } });
+    expect(gen(c.el).disabled).toBe(true);
+  });
+
+  it("fills the draft and shows it without calling the service", async () => {
+    const c = await mount();
+    gen(c.el).click();
+    await settle(c.el);
+    const pin = input(c.el, "PIN");
+    expect(pin.type).toBe("text");
+    expect(pin.value).toMatch(/^\d{4}$/); // follows the saved 4-digit PIN
+    expect(pin.value).not.toBe(FAKE_PIN);
+    expect(textOf(c.el)).toContain("New PIN, not saved yet.");
+    expect(c.callService).not.toHaveBeenCalled();
+    // blurring without typing does not save it
+    await blur(c.el, pin);
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("uses 5 digits when the slot has no saved PIN", async () => {
+    const c = await mount();
+    await c.el.updateComplete;
+    qa(c.el, '[role="tab"]')[2].click();
+    await settle(c.el);
+    gen(c.el).click();
+    await settle(c.el);
+    expect(input(c.el, "PIN").value).toMatch(/^\d{5}$/);
+  });
+
+  it("follows the length of an existing PIN", async () => {
+    const s = baseStates();
+    s["text.s1_pin"] = { state: "123987", attributes: { min: 0, max: 100, mode: "text" } };
+    const c = await mount({ states: s });
+    gen(c.el).click();
+    await settle(c.el);
+    expect(input(c.el, "PIN").value).toMatch(/^\d{6}$/);
+  });
+
+  it("Save sends once through the normal path", async () => {
+    const c = await mount();
+    gen(c.el).click();
+    await settle(c.el);
+    const value = input(c.el, "PIN").value;
+    button(c.el, "Save")!.click();
+    button(c.el, "Save")?.click();
+    await settle(c.el);
+    expect(pinCalls(c)).toHaveLength(1);
+    expect(pinCalls(c)[0][2].value).toBe(value);
+  });
+
+  it("Discard restores the saved value and sends nothing", async () => {
+    const c = await mount();
+    gen(c.el).click();
+    await settle(c.el);
+    button(c.el, "Discard")!.click();
+    await settle(c.el);
+    expect(input(c.el, "PIN").value).toBe(FAKE_PIN);
+    expect(textOf(c.el)).not.toContain("not saved yet");
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("typing turns it into an ordinary draft that saves on blur", async () => {
+    const c = await mount();
+    gen(c.el).click();
+    await settle(c.el);
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, "70913");
+    expect(q(c.el, ".gen")).toBeNull();
+    await blur(c.el, pin);
+    expect(pinCalls(c)).toHaveLength(1);
+    expect(pinCalls(c)[0][2].value).toBe("70913");
+  });
+
+  it("an untouched generated PIN is dropped, not sent, on tab switch and when back", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    gen(c.el).click();
+    await settle(c.el);
+    qa(c.el, '[role="tab"]')[2].click();
+    await settle(c.el);
+    expect(pinCalls(c)).toHaveLength(0);
+    qa(c.el, '[role="tab"]')[1].click();
+    await settle(c.el);
+    expect(input(c.el, "PIN").value).toBe(FAKE_PIN);
+    expect(q(c.el, ".gen")).toBeNull();
+  });
+
+  it("an untouched generated PIN is not sent on disconnect or leaving", async () => {
+    const c = await mount();
+    gen(c.el).click();
+    await settle(c.el);
+    expect(await c.el.requestLeave()).toBe(true);
+    expect(pinCalls(c)).toHaveLength(0);
+    gen(c.el).click();
+    await settle(c.el);
+    c.el.remove();
+    await settle(c.el);
+    expect(pinCalls(c)).toHaveLength(0);
+  });
+
+  it("Enter saves a generated PIN, and a typed-over one still flushes on tab switch", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    gen(c.el).click();
+    await settle(c.el);
+    input(c.el, "PIN").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle(c.el);
+    expect(pinCalls(c)).toHaveLength(1);
+    await type(c.el, input(c.el, "PIN"), "70913");
+    qa(c.el, '[role="tab"]')[2].click();
+    await settle(c.el);
+    expect(pinCalls(c)).toHaveLength(2);
+    expect(pinCalls(c)[1][2].value).toBe("70913");
+  });
+
+  it("avoids the key sequences of other slots", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    for (let i = 0; i < 40; i++) {
+      gen(c.el).click();
+      await settle(c.el);
+      const v = input(c.el, "PIN").value;
+      expect(keySequence(v)).not.toBe(keySequence("3715"));
+      expect(v).not.toBe(FAKE_PIN);
+    }
+  });
+
+  it("shows an error when none can be generated", async () => {
+    const c = await mount();
+    const spy = vi.spyOn(globalThis.crypto, "getRandomValues").mockImplementation(((a: Uint32Array) => {
+      a[0] = 0;
+      return a;
+    }) as never);
+    gen(c.el).click();
+    await settle(c.el);
+    spy.mockRestore();
+    expect(q(c.el, ".err")!.textContent).toContain("Couldn't generate a PIN");
+    expect(c.callService).not.toHaveBeenCalled();
+    expect(input(c.el, "PIN").value).toBe(FAKE_PIN);
   });
 });

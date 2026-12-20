@@ -575,3 +575,83 @@ export function pinClashes(
   }
   return out;
 }
+
+/** Length of a generated PIN when the slot has no saved PIN to copy the length from. */
+export const DEFAULT_GENERATED_PIN_LENGTH = 5;
+
+/** How many random candidates generatePin tries before giving up. */
+export const GENERATE_PIN_ATTEMPTS = 200;
+
+function isRun(values: number[]): boolean {
+  if (values.length < 2) {
+    return false;
+  }
+  const step = values[1] - values[0];
+  return (
+    (step === 1 || step === -1) && values.every((v, i) => i === 0 || v - values[i - 1] === step)
+  );
+}
+
+/**
+ * A PIN that is too easy to guess. Weak means any of:
+ *  - it presses only one key (11111, 12121, 1212);
+ *  - its digits step by exactly +1 or -1 all the way (12345, 54321, 3456);
+ *  - its keys step by exactly one key all the way (13579, 24680, 97531).
+ * Not digits, or empty: not judged weak here (validation handles those).
+ */
+export function isWeakPin(pin: string): boolean {
+  const keys = keySequence(pin);
+  if (keys === undefined) {
+    return false;
+  }
+  if (new Set(keys).size <= 1) {
+    return true;
+  }
+  if (isRun([...pin.trim()].map(Number))) {
+    return true;
+  }
+  return isRun([...keys].map((k) => k.charCodeAt(0)));
+}
+
+/** A uniform random number in [0, 1), from crypto when available. */
+export function secureRandom(): number {
+  const c = (globalThis as { crypto?: Crypto }).crypto;
+  if (c?.getRandomValues) {
+    return c.getRandomValues(new Uint32Array(1))[0] / 4294967296;
+  }
+  return Math.random();
+}
+
+/**
+ * A random PIN of `length` digits that is not weak and neither matches nor
+ * presses the same keys as any of `others` (empty and non-digit values are
+ * ignored). Returns undefined if no candidate is found in a bounded number of
+ * tries. `random` returns a number in [0, 1); inject one for tests.
+ */
+export function generatePin(
+  length: number,
+  others: string[],
+  random: () => number = secureRandom,
+): string | undefined {
+  if (!Number.isInteger(length) || length < MIN_PIN_LENGTH) {
+    return undefined;
+  }
+  const taken = new Set<string>();
+  for (const o of others) {
+    const k = keySequence(o);
+    if (k !== undefined) {
+      taken.add(k);
+    }
+  }
+  for (let i = 0; i < GENERATE_PIN_ATTEMPTS; i++) {
+    let pin = "";
+    for (let j = 0; j < length; j++) {
+      pin += String(Math.min(9, Math.floor(random() * 10)));
+    }
+    // Same keys covers an exact match too, since an equal PIN has equal keys.
+    if (!isWeakPin(pin) && !taken.has(keySequence(pin) as string)) {
+      return pin;
+    }
+  }
+  return undefined;
+}

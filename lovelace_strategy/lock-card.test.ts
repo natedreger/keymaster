@@ -1771,3 +1771,273 @@ describe("settings tab: review regressions", () => {
     expect(q(bad.el, ".leave")).toBeNull();
   });
 });
+
+describe("duplicate and same-key PINs", () => {
+  const SAME_KEYS = "3716"; // presses the same keys as 3715
+  const DUP = "3715";
+  const pinStates = (): Record<string, St> => {
+    const s = baseStates(3);
+    s["text.s2_pin"] = { state: DUP, attributes: { min: 0, max: 100, mode: "text" } };
+    s["text.s2_name"] = { state: "Sam", attributes: {} };
+    return s;
+  };
+  const pinCalls = (c: Ctx, entity = "text.s1_pin") =>
+    c.callService.mock.calls.filter((a) => a[2]?.entity_id === entity);
+  const hold = (el: KeymasterLockCard) => q(el, ".hold");
+  const noPinText = (el: KeymasterLockCard) => {
+    const t = textOf(el);
+    expect(t).not.toContain(SAME_KEYS);
+    expect(t).not.toContain(DUP);
+    expect(t).not.toContain(FAKE_PIN);
+    expect(el.shadowRoot!.innerHTML).not.toContain(SAME_KEYS);
+  };
+
+  it("never sends an exact duplicate: blur, Enter, tab switch, disconnect", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, DUP);
+    await blur(c.el, pin);
+    expect(pinCalls(c)).toHaveLength(0);
+    expect(q(c.el, ".err")!.textContent).toBe("Slot 2 (Sam) already uses this PIN. Choose a different one.");
+    expect(q(c.el, ".err")!.getAttribute("role")).toBe("alert");
+    noPinText(c.el);
+    pin.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle(c.el);
+    expect(pinCalls(c)).toHaveLength(0);
+    slotTabs(c.el)[1].click();
+    await settle(c.el);
+    expect(slotTabs(c.el)[0].getAttribute("aria-selected")).toBe("true"); // stayed
+    expect(pinCalls(c)).toHaveLength(0);
+    c.el.remove();
+    await settle(c.el);
+    expect(pinCalls(c)).toHaveLength(0);
+  });
+
+  it("calls an unnamed slot just 'Slot n' and lists several", async () => {
+    const s = baseStates(3);
+    s["text.s2_pin"] = { state: DUP, attributes: {} };
+    s["text.s3_pin"] = { state: DUP, attributes: {} };
+    const c = await mount({ states: s, slots: 3 });
+    await type(c.el, input(c.el, "PIN"), DUP);
+    await blur(c.el, input(c.el, "PIN"));
+    expect(q(c.el, ".err")!.textContent).toBe("Slot 2 and Slot 3 already use this PIN. Choose a different one.");
+  });
+
+  it("holds a same-keys PIN, warns, and does not send it", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, SAME_KEYS);
+    await blur(c.el, pin);
+    expect(pinCalls(c)).toHaveLength(0);
+    expect(hold(c.el)!.getAttribute("role")).toBe("status");
+    expect(hold(c.el)!.textContent).toContain("Slot 2 (Sam) uses the same keys.");
+    expect(hold(c.el)!.textContent).toContain("(1/2, 3/4, 5/6, 7/8, 9/0)");
+    expect(button(c.el, "Save anyway")).toBeTruthy();
+    expect(button(c.el, "Discard")).toBeTruthy();
+    expect(q(c.el, ".pending")).toBeNull(); // no "Not saved yet" beside the warning
+    noPinText(c.el);
+  });
+
+  it("Save anyway sends exactly that value once, even when clicked twice or after a blur", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, SAME_KEYS);
+    await blur(c.el, pin);
+    const btn = button(c.el, "Save anyway")!;
+    pin.focus();
+    pin.dispatchEvent(new Event("blur")); // the click blurs the input first
+    btn.click();
+    btn.click();
+    await settle(c.el);
+    expect(pinCalls(c)).toEqual([["text", "set_value", { entity_id: "text.s1_pin", value: SAME_KEYS }]]);
+    expect(hold(c.el)).toBeNull();
+  });
+
+  it("editing the draft withdraws the approval", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, SAME_KEYS);
+    await blur(c.el, pin);
+    await type(c.el, pin, "3726"); // still the same keys, edited
+    expect(hold(c.el)).toBeNull();
+    await blur(c.el, pin);
+    expect(pinCalls(c)).toHaveLength(0); // held again, not sent
+    expect(hold(c.el)).toBeTruthy();
+  });
+
+  it("a failed Save anyway shows the generic error and no PIN text", async () => {
+    const callService = vi.fn().mockRejectedValue(new Error(`bad ${SAME_KEYS}`));
+    const c = await mount({ states: pinStates(), slots: 3, callService });
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, SAME_KEYS);
+    await blur(c.el, pin);
+    button(c.el, "Save anyway")!.click();
+    await settle(c.el);
+    expect(q(c.el, ".err")!.textContent).toContain("Couldn't save");
+    noPinText(c.el);
+  });
+
+  it("Discard and Escape restore the saved PIN and clear the warning", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    let pin = input(c.el, "PIN");
+    await type(c.el, pin, SAME_KEYS);
+    await blur(c.el, pin);
+    button(c.el, "Discard")!.click();
+    await settle(c.el);
+    expect(hold(c.el)).toBeNull();
+    expect(input(c.el, "PIN").value).toBe(FAKE_PIN);
+    pin = input(c.el, "PIN");
+    await type(c.el, pin, SAME_KEYS);
+    await blur(c.el, pin);
+    pin.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle(c.el);
+    expect(hold(c.el)).toBeNull();
+    expect(input(c.el, "PIN").value).toBe(FAKE_PIN);
+    // Escape inside the warning (on a button) discards too.
+    await type(c.el, input(c.el, "PIN"), SAME_KEYS);
+    await blur(c.el, input(c.el, "PIN"));
+    button(c.el, "Save anyway")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle(c.el);
+    expect(hold(c.el)).toBeNull();
+    expect(pinCalls(c)).toHaveLength(0);
+  });
+
+  it("a held or duplicate draft keeps the user on the slot with the message visible; disconnect sends nothing", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    await type(c.el, input(c.el, "PIN"), SAME_KEYS);
+    slotTabs(c.el)[1].click();
+    await settle(c.el);
+    expect(slotTabs(c.el)[0].getAttribute("aria-selected")).toBe("true");
+    expect(hold(c.el)).toBeTruthy();
+    c.el.remove();
+    await settle(c.el);
+    expect(pinCalls(c)).toHaveLength(0);
+  });
+
+  it("a config change does not send a held PIN either", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    await type(c.el, input(c.el, "PIN"), SAME_KEYS);
+    c.el.setConfig({ type: "custom:keymaster-lock-card", config_entry_id: "other" });
+    await settle(c.el);
+    expect(pinCalls(c)).toHaveLength(0);
+  });
+
+  it("requestLeave refuses, with the message visible, for a held or duplicate PIN", async () => {
+    const c = await mount({ states: pinStates(), slots: 3 });
+    expect(await c.el.requestLeave()).toBe(true);
+    await type(c.el, input(c.el, "PIN"), SAME_KEYS);
+    expect(await c.el.requestLeave()).toBe(false);
+    expect(hold(c.el)).toBeTruthy();
+    await type(c.el, input(c.el, "PIN"), DUP);
+    expect(await c.el.requestLeave()).toBe(false);
+    expect(q(c.el, ".err")!.textContent).toContain("already uses this PIN");
+    expect(pinCalls(c)).toHaveLength(0);
+    await type(c.el, input(c.el, "PIN"), "9999");
+    expect(await c.el.requestLeave()).toBe(true);
+  });
+
+  it("checks two drafts flushed together against each other", async () => {
+    const c = await mount({ slots: 3 });
+    const mk = (id: string) => c.el as unknown as {
+      _drafts: Record<string, string>;
+      _draftInfo: Map<string, { kind: string; slot: number }>;
+      _flushDrafts(o: { refuseInvalid: boolean; alert: boolean }): boolean;
+    };
+    const el = mk("x");
+    el._drafts = { "text.s1_pin": "5555", "text.s2_pin": "5555" };
+    el._draftInfo.set("text.s1_pin", { kind: "pin", slot: 1 });
+    el._draftInfo.set("text.s2_pin", { kind: "pin", slot: 2 });
+    expect(el._flushDrafts({ refuseInvalid: false, alert: false })).toBe(true);
+    await settle(c.el);
+    expect(pinCalls(c, "text.s1_pin")).toHaveLength(1);
+    expect(pinCalls(c, "text.s2_pin")).toHaveLength(0);
+  });
+
+  it("does not block an unchanged PIN or clearing one, even when it clashes", async () => {
+    const s = pinStates();
+    s["text.s1_pin"] = { state: SAME_KEYS, attributes: { min: 0, max: 100, mode: "text" } };
+    const c = await mount({ states: s, slots: 3 });
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, SAME_KEYS);
+    await blur(c.el, pin);
+    expect(pinCalls(c)).toHaveLength(0);
+    expect(hold(c.el)).toBeNull();
+    await type(c.el, pin, "");
+    await blur(c.el, pin);
+    expect(pinCalls(c)).toEqual([["text", "set_value", { entity_id: "text.s1_pin", value: "" }]]);
+  });
+
+  it("ignores redacted, empty and unavailable PINs on other slots", async () => {
+    const s = baseStates(3);
+    s["text.s2_pin"] = { state: "[REDACTED]", attributes: {} };
+    s["text.s3_pin"] = { state: "unavailable", attributes: {} };
+    const c = await mount({ states: s, slots: 3 });
+    const pin = input(c.el, "PIN");
+    await type(c.el, pin, "5555");
+    await blur(c.el, pin);
+    expect(pinCalls(c)).toHaveLength(1);
+  });
+
+  it("checks a PIN against another slot's PIN that was just sent", async () => {
+    const c = await mount({ slots: 3 });
+    await type(c.el, input(c.el, "PIN"), "5555");
+    await blur(c.el, input(c.el, "PIN"));
+    slotTabs(c.el)[1].click();
+    await settle(c.el);
+    await type(c.el, input(c.el, "PIN"), "5555"); // the state hasn't caught up yet
+    await blur(c.el, input(c.el, "PIN"));
+    expect(pinCalls(c, "text.s2_pin")).toHaveLength(0);
+    expect(q(c.el, ".err")!.textContent).toContain("Slot 1 (Nate) already uses this PIN");
+  });
+
+  it("warns on the slot page about a saved clash, and clears live", async () => {
+    const s = baseStates(3);
+    s["text.s2_pin"] = { state: "4825", attributes: {} }; // same keys as 4826
+    const c = await mount({ states: s, slots: 3 });
+    expect(q(c.el, ".warn")!.textContent).toContain(
+      "Uses the same keys as slot 2, so a keypad with two digits on each key can't tell them apart.",
+    );
+    await c.push({ "text.s2_pin": { state: "4826", attributes: {} } });
+    expect(q(c.el, ".warn")!.textContent).toContain("Same PIN as slot 2. Change one of them.");
+    await c.push({ "text.s2_pin": { state: "1111", attributes: {} } });
+    expect(q(c.el, ".warn")).toBeNull();
+    await c.push({ "text.s2_name": { state: "Sam", attributes: {} }, "text.s2_pin": { state: "4826", attributes: {} } });
+    expect(q(c.el, ".warn")!.textContent).toContain("Same PIN as slot 2 (Sam).");
+  });
+
+  it("doesn't show the saved-clash warning next to a draft message", async () => {
+    const s = baseStates(3);
+    s["text.s2_pin"] = { state: "4825", attributes: {} };
+    const c = await mount({ states: s, slots: 3 });
+    await type(c.el, input(c.el, "PIN"), "4816");
+    await blur(c.el, input(c.el, "PIN"));
+    expect(hold(c.el)).toBeTruthy();
+    expect(qa(c.el, ".warn")).toHaveLength(1);
+  });
+
+  it("marks clashing rows in the Settings table with text, and clears live", async () => {
+    const s = baseStates(3);
+    s["text.s2_pin"] = { state: "4826", attributes: {} };
+    s["text.s3_pin"] = { state: "4825", attributes: {} };
+    const c = await mount({ states: s, slots: 3 });
+    await openSettings(c);
+    const rows = qa(c.el, ".slots tbody tr");
+    expect(rows[0].textContent).toContain("⚠ Same PIN as slot 2");
+    expect(rows[0].textContent).toContain("⚠ Same keys as slot 3");
+    expect(rows[1].textContent).toContain("⚠ Same PIN as slot 1");
+    expect(rows[2].textContent).toContain("⚠ Same keys as slot 1");
+    expect(c.el.shadowRoot!.innerHTML).not.toContain("4825");
+    await c.push({ "text.s2_pin": { state: "1111", attributes: {} }, "text.s3_pin": { state: "3333", attributes: {} } });
+    expect(qa(c.el, ".clash")).toHaveLength(0);
+  });
+
+  it("slots following a parent (unavailable PINs) cause no warnings", async () => {
+    const s = baseStates(3);
+    s["text.s2_pin"] = { state: "unavailable", attributes: {} };
+    s["text.s3_pin"] = { state: "unavailable", attributes: {} };
+    const c = await mount({ states: s, slots: 3 });
+    expect(q(c.el, ".warn")).toBeNull();
+    await openSettings(c);
+    expect(qa(c.el, ".clash")).toHaveLength(0);
+  });
+});

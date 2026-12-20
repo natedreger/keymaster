@@ -507,3 +507,71 @@ export function lastUsedText(
   }
   return formatInZone(lastUsed.state, tz, locale) || "—";
 }
+
+/* ------------------------- keypads with paired digits ------------------------ */
+/*
+ * Some keypads put two digits on each key (1/2, 3/4, 5/6, 7/8, 9/0), so two
+ * PINs that press the same keys in the same order can't be told apart.
+ */
+
+const KEY_OF: Record<string, string> = {
+  "1": "a",
+  "2": "a",
+  "3": "b",
+  "4": "b",
+  "5": "c",
+  "6": "c",
+  "7": "d",
+  "8": "d",
+  "9": "e",
+  "0": "e",
+};
+
+/** The keys a PIN presses, in order, or undefined for anything that isn't all digits. */
+export function keySequence(pin: string): string | undefined {
+  const v = pin.trim();
+  if (v === "" || !/^\d+$/.test(v)) {
+    return undefined;
+  }
+  return [...v].map((d) => KEY_OF[d]).join("");
+}
+
+export interface PinClashes {
+  /** Slots with exactly this PIN. */
+  exact: number[];
+  /** Slots whose PIN differs but presses the same keys in the same order. */
+  sameKeys: number[];
+}
+
+/**
+ * Which other slots clash with `pin`. Empty, unknown/unavailable and non-digit
+ * values (such as a hidden "[REDACTED]" or "****") are ignored on both sides.
+ * An exact match wins over a same-keys match.
+ */
+export function pinClashes(
+  pin: string,
+  ownSlot: number,
+  others: Array<{ slot: number; pin: string }>,
+): PinClashes {
+  const out: PinClashes = { exact: [], sameKeys: [] };
+  const mine = keySequence(pin);
+  if (mine === undefined) {
+    return out;
+  }
+  const own = pin.trim();
+  for (const o of others) {
+    if (o.slot === ownSlot) {
+      continue;
+    }
+    const theirs = keySequence(o.pin);
+    if (theirs === undefined) {
+      continue;
+    }
+    if (o.pin.trim() === own) {
+      out.exact.push(o.slot);
+    } else if (theirs === mine) {
+      out.sameKeys.push(o.slot);
+    }
+  }
+  return out;
+}

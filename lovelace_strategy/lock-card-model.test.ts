@@ -7,10 +7,12 @@ import {
   dateRangeIssue,
   dayHoursIssue,
   hiddenActiveLimits,
+  keySequence,
   limitVisibility,
   lockOffline,
   noDaysAllowed,
   normalizeTime,
+  pinClashes,
   propSlug,
   resolveEntities,
   tabLabel,
@@ -244,5 +246,40 @@ describe("lock level", () => {
     expect(tabLabel(reg2.slots.get(1)!, { "text.n1": st("unknown") })).toBe("1");
     expect(tabLabel(reg2.slots.get(1)!, { "text.n1": st("unavailable") })).toBe("1");
     expect(tabLabel(reg2.slots.get(2)!, {})).toBe("2");
+  });
+});
+
+describe("paired-digit keypad helpers", () => {
+  it("maps digits to keys, including 9/0, in order and length", () => {
+    expect(keySequence("1357")).toBe(keySequence("2468"));
+    expect(keySequence("9090")).toBe(keySequence("0909"));
+    expect(keySequence("9")).toBe(keySequence("0"));
+    expect(keySequence("1357")).not.toBe(keySequence("3157")); // order matters
+    expect(keySequence("1357")).not.toBe(keySequence("13579")); // length matters
+    expect(keySequence("1357")).not.toBe(keySequence("1359"));
+  });
+
+  it("gives no keys for empty or non-digit values", () => {
+    for (const v of ["", " ", "[REDACTED]", "****", "unknown", "12a4"]) {
+      expect(keySequence(v)).toBeUndefined();
+    }
+  });
+
+  it("finds exact and same-key matches by slot, exact winning, ignoring junk", () => {
+    const others = [
+      { slot: 1, pin: "4826" },
+      { slot: 2, pin: "3715" },
+      { slot: 3, pin: "" },
+      { slot: 4, pin: "[REDACTED]" },
+      { slot: 5, pin: "3715" },
+      { slot: 6, pin: "9999" },
+      { slot: 7, pin: "unavailable" },
+    ];
+    expect(pinClashes("3715", 9, others)).toEqual({ exact: [2, 5], sameKeys: [1] });
+    expect(pinClashes("3716", 9, others)).toEqual({ exact: [], sameKeys: [1, 2, 5] });
+    expect(pinClashes("4826", 1, others)).toEqual({ exact: [], sameKeys: [2, 5] }); // own slot skipped
+    expect(pinClashes("", 9, others)).toEqual({ exact: [], sameKeys: [] });
+    expect(pinClashes("****", 9, others)).toEqual({ exact: [], sameKeys: [] });
+    expect(pinClashes("1234", 9, others)).toEqual({ exact: [], sameKeys: [] });
   });
 });

@@ -28,6 +28,7 @@ import {
   limitVisibility,
   lockOffline,
   noDaysAllowed,
+  pinClashes,
   resolveEntities,
   syncText,
   tabLabel,
@@ -176,6 +177,7 @@ export class KeymasterLockCard extends LitElement {
     _childVersion: { state: true },
     _flowVersion: { state: true },
     _failedSlots: { state: true },
+    _held: { state: true },
   };
 
   static getStubConfig(): Record<string, unknown> {
@@ -226,6 +228,12 @@ export class KeymasterLockCard extends LitElement {
   private _failedSlots: number[] = [];
   /** Which field kind and slot each draft belongs to, recorded when typed. */
   private _draftInfo = new Map<string, { kind: string; slot: number }>();
+  /** PIN fields held back for a same-keys warning (entity id → message, no PIN text). */
+  private _held: Record<string, string> = {};
+  /** Same-keys PINs the user chose to save anyway (entity id → exact value approved). */
+  private _approved = new Map<string, string>();
+  /** PINs just sent, so other slots are checked against them before the state catches up. */
+  private _pinSent = new Map<string, { value: string; at: number }>();
   private _childEls = new Map<number, HTMLElement>();
   private _childErrors = new Map<number, string>();
   private _childLoading = new Set<number>();
@@ -285,6 +293,7 @@ export class KeymasterLockCard extends LitElement {
     this._flushDrafts({ refuseInvalid: false, alert: false });
     this._drafts = {};
     this._draftInfo.clear();
+    this._clearPinHolds();
     for (const { timer } of this._settle.values()) {
       clearTimeout(timer);
     }
@@ -311,6 +320,8 @@ export class KeymasterLockCard extends LitElement {
     this._meta = undefined;
     this._lock = undefined;
     this._relevantIds = [];
+    this._clearPinHolds();
+    this._pinSent.clear();
     this._drafts = {};
     this._errors = {};
     this._confirmReset = false;
@@ -689,6 +700,7 @@ export class KeymasterLockCard extends LitElement {
       this._settle.delete(entityId);
     }
     this._draftInfo.set(entityId, { kind, slot: this._tabId });
+    this._clearPinHold(entityId); // editing withdraws any warning and approval
     this._setDraft(entityId, (ev.target as HTMLInputElement).value);
     this._setError(entityId);
   }
@@ -700,6 +712,7 @@ export class KeymasterLockCard extends LitElement {
     } else if (ev.key === "Escape") {
       this._setDraft(entityId);
       this._draftInfo.delete(entityId);
+      this._clearPinHold(entityId);
       this._setError(entityId);
     }
   }
@@ -712,11 +725,14 @@ export class KeymasterLockCard extends LitElement {
   private _judge(
     entityId: string,
     kind: string,
+    accepted: Array<{ slot: number; pin: string }> = [],
   ):
     | { act: "skip" }
     | { act: "drop" }
     | { act: "same" }
     | { act: "invalid"; error: string }
+    | { act: "duplicate"; error: string }
+    | { act: "held"; message: string }
     | { act: "send"; value: string; spec: FieldSpec } {
     const raw = this._drafts[entityId];
     if (raw === undefined || this._busy[entityId] || this._settle.has(entityId)) {
@@ -734,7 +750,164 @@ export class KeymasterLockCard extends LitElement {
     if (spec.same(result.value, state)) {
       return { act: "same" };
     }
+    if (kind === "pin") {
+      const block = this._pinBlock(entityId, result.value, accepted);
+      if (block) {
+        return block;
+      }
+    }
     return { act: "send", value: result.value, spec };
+  }
+
+  /* ----------------------- duplicate and same-key PINs ----------------------- */
+
+  private _slotOfPin(pinId: string): SlotEntities | undefined {
+    for (const s of this._lock?.slots.values() ?? []) {
+      if (s.pin === pinId) {
+        return s;
+      }
+    }
+    return undefined;
+  }
+
+  /** A slot's PIN as the lock will have it: one just sent, else the state. */
+  private _effectivePin(slot: SlotEntities): string {
+    const sent = slot.pin ? this._pinSent.get(slot.pin) : undefined;
+    if (sent && Date.now() - sent.at < SETTLE_TIMEOUT_MS) {
+      return sent.value;
+    }
+    return valueOf(this._st(slot.pin)).trim();
+  }
+
+  private _otherPins(
+    ownSlot: number,
+    accepted: Array<{ slot: number; pin: string }> = [],
+  ): Array<{ slot: number; pin: string }> {
+    const out: Array<{ slot: number; pin: string }> = [];
+    for (const s of this._lock?.slots.values() ?? []) {
+      if (s.slot === ownSlot || !s.pin) {
+        continue;
+      }
+      const early = accepted.find((a) => a.slot === s.slot);
+      out.push({ slot: s.slot, pin: early ? early.pin : this._effectivePin(s) });
+    }
+    return out;
+  }
+
+  private _slotRef(n: number, lower = false): string {
+    const s = this._lock?.slots.get(n);
+    const name = s ? valueOf(this._st(s.name)).trim() : "";
+    const base = `${lower ? "slot" : "Slot"} ${n}`;
+    return name ? `${base} (${name})` : base;
+  }
+
+  private _refList(slots: number[], lower = false): string {
+    const refs = slots.map((n) => this._slotRef(n, lower));
+    return refs.length > 1 ? `${refs.slice(0, -1).join(", ")} and ${refs[refs.length - 1]}` : refs[0];
+  }
+
+  /** Whether a PIN about to be saved clashes with another slot. Never includes PIN text. */
+  private _pinBlock(
+    entityId: string,
+    value: string,
+    accepted: Array<{ slot: number; pin: string }>,
+  ): { act: "duplicate"; error: string } | { act: "held"; message: string } | undefined {
+    const own = this._slotOfPin(entityId);
+    if (!own) {
+      return undefined;
+    }
+    const { exact, sameKeys } = pinClashes(value, own.slot, this._otherPins(own.slot, accepted));
+    if (exact.length) {
+      return {
+        act: "duplicate",
+        error: `${this._refList(exact)} already ${exact.length > 1 ? "use" : "uses"} this PIN. Choose a different one.`,
+      };
+    }
+    if (sameKeys.length && this._approved.get(entityId) !== value) {
+      return {
+        act: "held",
+        message: `${this._refList(sameKeys)} ${sameKeys.length > 1 ? "use" : "uses"} the same keys. Your keypad can't tell these PINs apart if it has two digits on each key (1/2, 3/4, 5/6, 7/8, 9/0).`,
+      };
+    }
+    return undefined;
+  }
+
+  private _hold(id: string, message: string): void {
+    if (this._held[id] !== message) {
+      this._held = { ...this._held, [id]: message };
+    }
+  }
+
+  private _clearPinHold(id: string): void {
+    this._approved.delete(id);
+    if (id in this._held) {
+      const next = { ...this._held };
+      delete next[id];
+      this._held = next;
+    }
+  }
+
+  private _clearPinHolds(): void {
+    this._approved.clear();
+    this._held = {};
+  }
+
+  private _notePinSent(id: string, kind: string, value: string): void {
+    if (kind === "pin") {
+      this._pinSent.set(id, { value, at: Date.now() });
+    }
+  }
+
+  /** "Save anyway": send exactly the held value, once. */
+  private _saveAnyway(id: string): void {
+    const raw = this._drafts[id];
+    if (raw === undefined || !this._held[id]) {
+      return; // already sent, or withdrawn
+    }
+    this._approved.set(id, raw.trim());
+    void this._commit(id, "pin");
+  }
+
+  private _discardPin(id: string): void {
+    this._setDraft(id);
+    this._draftInfo.delete(id);
+    this._clearPinHold(id);
+    this._setError(id);
+    void this._focusPin();
+  }
+
+  private async _focusPin(): Promise<void> {
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLElement>('.input[aria-label="PIN"]')?.focus();
+  }
+
+  /**
+   * True when a slot PIN draft is held back or a duplicate: the messages are
+   * shown and the caller must stay. Other drafts are not judged here.
+   */
+  private _hasBlockedPin(): boolean {
+    let blocked = false;
+    const accepted: Array<{ slot: number; pin: string }> = [];
+    for (const id of Object.keys(this._drafts)) {
+      const info = this._draftInfo.get(id);
+      if (info?.kind !== "pin") {
+        continue;
+      }
+      const j = this._judge(id, "pin", accepted);
+      if (j.act === "duplicate") {
+        this._setError(id, j.error);
+        blocked = true;
+      } else if (j.act === "held") {
+        this._hold(id, j.message);
+        blocked = true;
+      } else if (j.act === "send") {
+        const own = this._slotOfPin(id);
+        if (own) {
+          accepted.push({ slot: own.slot, pin: j.value });
+        }
+      }
+    }
+    return blocked;
   }
 
   /** Validate and send a draft. Called on blur or Enter. */
@@ -752,16 +925,30 @@ export class KeymasterLockCard extends LitElement {
       this._setError(entityId, j.error);
       return;
     }
+    if (j.act === "duplicate") {
+      this._clearPinHold(entityId);
+      this._setError(entityId, j.error);
+      return;
+    }
+    if (j.act === "held") {
+      this._setError(entityId);
+      this._hold(entityId, j.message);
+      return;
+    }
     if (j.act === "same") {
+      this._clearPinHold(entityId);
       this._setDraft(entityId);
       this._setError(entityId);
       return;
     }
+    this._clearPinHold(entityId);
+    this._notePinSent(entityId, kind, j.value);
     const slot = this._draftInfo.get(entityId)?.slot ?? this._tabId;
     const gen = this._loadId;
     const [domain, service, data] = j.spec.call(j.value);
     const ok = await this._service(domain, service, entityId, data);
     if (!ok) {
+      this._pinSent.delete(entityId);
       this._setDraft(entityId); // restore the real value
       // The user may have switched slots while this was in flight.
       if (gen === this._loadId && this._tabId !== slot) {
@@ -785,28 +972,45 @@ export class KeymasterLockCard extends LitElement {
    * a later blur, Enter or second flush cannot send the same value again.
    */
   private _flushDrafts(opts: { refuseInvalid: boolean; alert: boolean }): boolean {
-    const sends: Array<{ id: string; slot: number; value: string; spec: FieldSpec }> = [];
+    const sends: Array<{ id: string; kind: string; slot: number; value: string; spec: FieldSpec }> = [];
     const errors: Record<string, string> = {};
+    const holds: Record<string, string> = {};
+    // PINs accepted earlier in this pass, so two drafts are checked against each other.
+    const accepted: Array<{ slot: number; pin: string }> = [];
     for (const id of Object.keys(this._drafts)) {
       const info = this._draftInfo.get(id);
       if (!info) {
         continue;
       }
-      const j = this._judge(id, info.kind);
-      if (j.act === "invalid") {
+      const j = this._judge(id, info.kind, accepted);
+      if (j.act === "invalid" || j.act === "duplicate") {
         errors[id] = j.error;
+      } else if (j.act === "held") {
+        holds[id] = j.message;
       } else if (j.act === "send") {
-        sends.push({ id, slot: info.slot, value: j.value, spec: j.spec });
+        sends.push({ id, kind: info.kind, slot: info.slot, value: j.value, spec: j.spec });
+        const own = info.kind === "pin" ? this._slotOfPin(id) : undefined;
+        if (own) {
+          accepted.push({ slot: own.slot, pin: j.value });
+        }
       }
     }
-    if (opts.refuseInvalid && Object.keys(errors).length) {
+    // A duplicate or held PIN is never sent: it keeps the user here, or is dropped.
+    if (opts.refuseInvalid && (Object.keys(errors).length || Object.keys(holds).length)) {
       this._errors = { ...this._errors, ...errors };
+      for (const [id, message] of Object.entries(holds)) {
+        this._hold(id, message);
+      }
       return false;
     }
     const gen = this._loadId;
-    for (const { id, slot, value, spec } of sends) {
+    for (const { id, kind, slot, value, spec } of sends) {
       const [domain, service, data] = spec.call(value);
+      this._notePinSent(id, kind, value);
       void this._service(domain, service, id, data).then((ok) => {
+        if (!ok) {
+          this._pinSent.delete(id);
+        }
         if (!ok && opts.alert && gen === this._loadId && this._tabId !== slot) {
           this._noteFailedSlot(slot);
         }
@@ -847,6 +1051,8 @@ export class KeymasterLockCard extends LitElement {
     this._settle.clear();
     this._drafts = {};
     this._draftInfo.clear();
+    this._clearPinHolds();
+    this._pinSent.clear();
     this._errors = {};
   }
 
@@ -914,6 +1120,7 @@ export class KeymasterLockCard extends LitElement {
     this._failedSlots = this._failedSlots.filter((n) => n !== (target === "settings" ? SETTINGS_TAB : target));
     this._drafts = {};
     this._draftInfo.clear();
+    this._clearPinHolds();
     this._errors = {};
     this._confirmReset = false;
     this._confirmLockReset = false;
@@ -936,6 +1143,11 @@ export class KeymasterLockCard extends LitElement {
    * Save / Discard / Stay prompt is shown; Stay or a failed save resolves false.
    */
   public requestLeave(): Promise<boolean> {
+    // A held or duplicate PIN would be dropped silently: stay with the message shown.
+    if (this._hasBlockedPin()) {
+      void this._focusInvalid();
+      return Promise.resolve(false);
+    }
     if (!this._onSettings || this._flow.saving) {
       return Promise.resolve(!this._flow.saving);
     }
@@ -1010,7 +1222,7 @@ export class KeymasterLockCard extends LitElement {
 
   private async _focusInvalid(): Promise<void> {
     await this.updateComplete;
-    this.renderRoot.querySelector<HTMLElement>('.input[aria-invalid="true"]')?.focus();
+    this.renderRoot.querySelector<HTMLElement>('.input[aria-invalid="true"], .input[data-held]')?.focus();
   }
 
   private async _onTabKey(ev: KeyboardEvent): Promise<void> {
@@ -1262,7 +1474,7 @@ export class KeymasterLockCard extends LitElement {
 
   /** "Not saved yet" while a typed value is unsent, "Saving…" while it is on its way. */
   private _saveState(id: string | undefined) {
-    if (!id || this._errors[id]) {
+    if (!id || this._errors[id] || this._held[id]) {
       return nothing;
     }
     if (this._busy[id] || this._settle.has(id)) {
@@ -1330,6 +1542,7 @@ export class KeymasterLockCard extends LitElement {
       type=${attrs.type}
       aria-label=${label}
       aria-invalid=${invalid ? "true" : "false"}
+      data-held=${this._held[id] ? "true" : nothing}
       autocomplete=${attrs.masked ? "new-password" : "off"}
       .value=${live(shown)}
       ?disabled=${!this._writable(id)}
@@ -1337,6 +1550,50 @@ export class KeymasterLockCard extends LitElement {
       @blur=${() => void this._commit(id, kind)}
       @keydown=${(e: KeyboardEvent) => this._onKey(id, kind, e)}
     />`;
+  }
+
+  /** The same-keys warning with its two choices. The message never contains PIN text. */
+  private _renderPinHold(slot: SlotEntities) {
+    const id = slot.pin;
+    const message = id ? this._held[id] : undefined;
+    if (!id || !message) {
+      return nothing;
+    }
+    return html`<div
+      class="warn hold"
+      role="status"
+      @keydown=${(e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          this._discardPin(id);
+        }
+      }}
+    >
+      <div>⚠ ${message}</div>
+      <div class="hold-actions">
+        <button type="button" class="btn" @click=${() => this._saveAnyway(id)}>Save anyway</button>
+        <button type="button" class="btn" @click=${() => this._discardPin(id)}>Discard</button>
+      </div>
+    </div>`;
+  }
+
+  /** The saved PIN clashes with another slot (shown when no draft message is). */
+  private _renderSavedClash(slot: SlotEntities) {
+    const id = slot.pin;
+    if (!id || this._errors[id] || this._held[id]) {
+      return nothing;
+    }
+    const { exact, sameKeys } = pinClashes(
+      this._effectivePin(slot),
+      slot.slot,
+      this._otherPins(slot.slot),
+    );
+    return html`${exact.length
+      ? this._warn(`Same PIN as ${this._refList(exact, true)}. Change one of them.`)
+      : nothing}${sameKeys.length
+      ? this._warn(
+          `Uses the same keys as ${this._refList(sameKeys, true)}, so a keypad with two digits on each key can't tell them apart.`,
+        )
+      : nothing}`;
   }
 
   private _renderSlot(slot: SlotEntities) {
@@ -1385,7 +1642,7 @@ export class KeymasterLockCard extends LitElement {
                 : nothing}
             </div>
             <div class="hint">Digits only, at least 4. Leave empty to clear the code.</div>
-            ${this._saveState(slot.pin)}${this._fieldError(slot.pin)}
+            ${this._saveState(slot.pin)}${this._fieldError(slot.pin)}${this._renderPinHold(slot)}${this._renderSavedClash(slot)}
           </div>
         </div>
         <div class="switches">
@@ -1506,6 +1763,17 @@ export class KeymasterLockCard extends LitElement {
     </div>`;
   }
 
+  /** Short, text-based marker for a slot whose PIN clashes with another. */
+  private _tableClash(s: SlotEntities) {
+    const { exact, sameKeys } = pinClashes(this._effectivePin(s), s.slot, this._otherPins(s.slot));
+    const nums = (list: number[]) => list.join(", ");
+    return html`${exact.length
+      ? html`<div class="clash">⚠ Same PIN as slot ${nums(exact)}</div>`
+      : nothing}${sameKeys.length
+      ? html`<div class="clash">⚠ Same keys as slot ${nums(sameKeys)}</div>`
+      : nothing}`;
+  }
+
   private _renderSlotTable(lock: LockEntities) {
     const locale = this.hass?.locale?.language;
     const slots = [...lock.slots.values()];
@@ -1537,6 +1805,7 @@ export class KeymasterLockCard extends LitElement {
                     >
                       ${label === String(s.slot) ? `Slot ${s.slot}` : `${s.slot} ${label}`}
                     </button>
+                    ${this._tableClash(s)}
                   </th>
                   <td data-label="Active">${activeText(this._st(s.active))}</td>
                   <td data-label="Sync">${syncText(this._st(s.synced))}</td>
@@ -2101,6 +2370,18 @@ export class KeymasterLockCard extends LitElement {
       color: var(--primary-text-color);
       background: color-mix(in srgb, var(--warning-color, #ffa600) 20%, transparent);
       border-left: 3px solid var(--warning-color, #ffa600);
+    }
+    .hold-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 6px;
+    }
+    .clash {
+      margin-top: 2px;
+      font-size: var(--ha-font-size-s, 12px);
+      color: var(--primary-text-color);
+      overflow-wrap: anywhere;
     }
     .switches {
       display: grid;

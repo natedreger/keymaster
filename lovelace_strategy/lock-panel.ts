@@ -37,6 +37,7 @@ export class KeymasterPanel extends LitElement {
   private _locks: LockInfo[] = [];
   private _selectedId = "";
   private _loadId = 0;
+  private _pickId = 0;
   private _card?: KeymasterLockCard;
   private _cardFor = "";
 
@@ -48,6 +49,35 @@ export class KeymasterPanel extends LitElement {
       this._card.hass = this.hass;
     }
     this._syncCard();
+  }
+
+  /**
+   * Re-read the lock list (names may have changed in Configuration) without
+   * touching the card or the selection. Errors are ignored.
+   */
+  private async _refreshLocks(): Promise<void> {
+    if (!this.hass || this._status !== "ready") {
+      return;
+    }
+    const id = ++this._loadId;
+    try {
+      const locks = await this.hass.callWS<LockInfo[]>({
+        type: "keymaster/list_locks",
+      });
+      if (id !== this._loadId) {
+        return;
+      }
+      this._locks = [...locks].sort((a, b) =>
+        a.lock_name.localeCompare(b.lock_name, undefined, {
+          sensitivity: "base",
+        }),
+      );
+      if (!this._locks.some((l) => l.entry_id === this._selectedId)) {
+        this._selectedId = this._locks[0]?.entry_id ?? "";
+      }
+    } catch {
+      // Keep what is shown.
+    }
   }
 
   private async _load(): Promise<void> {
@@ -113,7 +143,24 @@ export class KeymasterPanel extends LitElement {
   }
 
   private _select(ev: Event): void {
-    this._selectedId = (ev.target as HTMLSelectElement).value;
+    const select = ev.target as HTMLSelectElement;
+    const next = select.value;
+    if (next === this._selectedId) {
+      return;
+    }
+    // Unsaved configuration edits get the card's own Save / Discard / Stay prompt.
+    const token = ++this._pickId;
+    const card = this._card;
+    void (card ? card.requestLeave() : Promise.resolve(true)).then((ok) => {
+      if (token !== this._pickId) {
+        return;
+      }
+      if (ok) {
+        this._selectedId = next;
+      } else {
+        select.value = this._selectedId;
+      }
+    });
   }
 
   private _body() {
@@ -171,7 +218,11 @@ export class KeymasterPanel extends LitElement {
           : nothing}
         <h1>Keymaster</h1>
       </div>
-      <main class="content">${this._body()}</main>
+      <main
+        class="content"
+        @keymaster-lock-config-changed=${() => void this._refreshLocks()}
+        >${this._body()}</main
+      >
     `;
   }
 

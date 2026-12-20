@@ -46,6 +46,7 @@ function createMockHass(
     user: includeUser ? { is_admin: isAdmin } : undefined,
     callService: vi.fn().mockResolvedValue(undefined),
     callWS: vi.fn(),
+    callApi: vi.fn(),
   };
 }
 

@@ -3,6 +3,7 @@
  * input validation and "is this limit complete" checks. No DOM, no hass.
  */
 import { slugify } from "./slugify";
+import { formatInZone } from "./zoned-time";
 
 export const DAY_NAMES = [
   "Monday",
@@ -60,6 +61,15 @@ export interface SlotEntities {
 
 export interface LockEntities {
   connected?: string;
+  autolockEnabled?: string;
+  autolockDay?: string;
+  autolockNight?: string;
+  retryLock?: string;
+  lockNotifications?: string;
+  doorNotifications?: string;
+  autolockTimer?: string;
+  parentName?: string;
+  resetLock?: string;
   slots: Map<number, SlotEntities>;
   isChild: boolean;
 }
@@ -136,7 +146,20 @@ export function resolveEntities(
     }
     slots.set(slot, entities);
   }
-  return { connected: find("binary_sensor.connected"), slots, isChild };
+  return {
+    connected: find("binary_sensor.connected"),
+    autolockEnabled: find("switch.autolock_enabled"),
+    autolockDay: find("number.autolock_min_day"),
+    autolockNight: find("number.autolock_min_night"),
+    retryLock: find("switch.retry_lock"),
+    lockNotifications: find("switch.lock_notifications"),
+    doorNotifications: find("switch.door_notifications"),
+    autolockTimer: find("sensor.autolock_timer"),
+    parentName: find("sensor.parent_name"),
+    resetLock: find("button.reset_lock"),
+    slots,
+    isChild,
+  };
 }
 
 /** Which limits to show: config flag AND the entities exist. */
@@ -277,19 +300,34 @@ export function validatePin(value: string, entity: StateLike | undefined): Valid
   return { ok: true, value: v };
 }
 
-/** Whole number within the entity's min/max (number.py: 0-100 uses). */
-export function validateCount(value: string, entity: StateLike | undefined): Validation {
+/** Whole number within the entity's min/max, falling back to the given bounds. */
+function validateWholeNumber(
+  value: string,
+  entity: StateLike | undefined,
+  fallbackMin: number,
+  fallbackMax: number,
+): Validation {
   const v = value.trim();
   if (v === "" || !/^-?\d+$/.test(v)) {
     return { ok: false, error: "Enter a whole number." };
   }
   const n = Number(v);
-  const min = numAttr(entity, "min") ?? 0;
-  const max = numAttr(entity, "max") ?? 100;
+  const min = numAttr(entity, "min") ?? fallbackMin;
+  const max = numAttr(entity, "max") ?? fallbackMax;
   if (n < min || n > max) {
     return { ok: false, error: `Enter a number from ${min} to ${max}.` };
   }
   return { ok: true, value: String(n) };
+}
+
+/** Uses remaining (number.py: 0-100 uses). */
+export function validateCount(value: string, entity: StateLike | undefined): Validation {
+  return validateWholeNumber(value, entity, 0, 100);
+}
+
+/** Auto lock delay in whole minutes (number.py: 1-1440). */
+export function validateMinutes(value: string, entity: StateLike | undefined): Validation {
+  return validateWholeNumber(value, entity, 1, 1440);
 }
 
 export function validateTime(value: string): Validation {
@@ -441,4 +479,31 @@ export function lockOffline(lock: LockEntities, states: StateMap): boolean {
 export function tabLabel(slot: SlotEntities, states: StateMap): string {
   const name = slot.name ? valueOf(states[slot.name]).trim() : "";
   return name || String(slot.slot);
+}
+
+/* ------------------- text shared by the slot view and Settings ------------------- */
+
+/** "Yes"/"No" for a slot's active sensor; "—" when unknown. */
+export function activeText(active: StateLike | undefined): string {
+  return isUsable(active) ? (active.state === "on" ? "Yes" : "No") : "—";
+}
+
+/** Sync status as reported by the slot's sensor; "—" when there is none. */
+export function syncText(synced: StateLike | undefined): string {
+  return valueOf(synced) || "—";
+}
+
+/** When a code was last used, in the given time zone. */
+export function lastUsedText(
+  lastUsed: StateLike | undefined,
+  tz: string,
+  locale?: string,
+): string {
+  if (!lastUsed || lastUsed.state === "unavailable") {
+    return "—";
+  }
+  if (lastUsed.state === "unknown") {
+    return "Never";
+  }
+  return formatInZone(lastUsed.state, tz, locale) || "—";
 }

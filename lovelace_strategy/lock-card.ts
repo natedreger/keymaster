@@ -2,6 +2,8 @@ import { LitElement, PropertyValues, css, html, nothing, svg } from "lit";
 import { keyed } from "lit/directives/keyed.js";
 import { live } from "lit/directives/live.js";
 
+import { renderConfigField, renderUnsupportedNote } from "./config-form-view";
+import { ConfigFlowSession } from "./config-flow-session";
 import { DOMAIN } from "./const";
 import {
   HomeAssistant,
@@ -16,30 +18,50 @@ import {
   StateLike,
   StateMap,
   Validation,
+  activeText,
   dateRangeIssue,
   dayHoursIssue,
   hiddenActiveLimits,
   isOn,
   isUsable,
+  lastUsedText,
   limitVisibility,
   lockOffline,
   noDaysAllowed,
   resolveEntities,
+  syncText,
   tabLabel,
   timeForInput,
   usesIssue,
   validateCount,
+  validateMinutes,
   validateName,
   validatePin,
   validateTime,
   valueOf,
 } from "./lock-card-model";
+import {
+  BadgeEntities,
+  badgeEntities,
+  notifyScript,
+  notifyWarning,
+  statusEntityIds,
+  statusTiles,
+} from "./lock-settings-model";
 import { KeymasterLockCardConfig } from "./types";
-import { formatInZone, isValidTimeZone, isoToZonedLocal, zonedLocalToIso } from "./zoned-time";
+import { isValidTimeZone, isoToZonedLocal, zonedLocalToIso } from "./zoned-time";
 
 export const REMASK_TIMEOUT_MS = 30_000;
 /** How long an accepted value stays on screen while waiting for the state update. */
 const SETTLE_TIMEOUT_MS = 4_000;
+/** Fired (bubbling, composed) after the lock's configuration was saved. */
+export const CONFIG_CHANGED_EVENT = "keymaster-lock-config-changed";
+/** Waits before each try at reloading the lock after a save; tests shorten these. */
+export const reloadTiming = { delaysMs: [1_000, 2_000, 4_000, 8_000] };
+/** The Settings tab's id in the tab order and in drafts (slot numbers start at 1). */
+const SETTINGS_TAB = -1;
+const GEAR_PATH =
+  "M12,15.5A3.5,3.5 0 0,1 8.5,12A3.5,3.5 0 0,1 12,8.5A3.5,3.5 0 0,1 15.5,12A3.5,3.5 0 0,1 12,15.5M19.43,12.97C19.47,12.65 19.5,12.33 19.5,12C19.5,11.67 19.47,11.34 19.43,11L21.54,9.37C21.73,9.22 21.78,8.95 21.66,8.73L19.66,5.27C19.54,5.05 19.27,4.96 19.05,5.05L16.56,6.05C16.04,5.66 15.5,5.32 14.87,5.07L14.5,2.42C14.46,2.18 14.25,2 14,2H10C9.75,2 9.54,2.18 9.5,2.42L9.13,5.07C8.5,5.32 7.96,5.66 7.44,6.05L4.95,5.05C4.73,4.96 4.46,5.05 4.34,5.27L2.34,8.73C2.21,8.95 2.27,9.22 2.46,9.37L4.57,11C4.53,11.34 4.5,11.67 4.5,12C4.5,12.33 4.53,12.65 4.57,12.97L2.46,14.63C2.27,14.78 2.21,15.05 2.34,15.27L4.34,18.73C4.46,18.95 4.73,19.03 4.95,18.95L7.44,17.94C7.96,18.34 8.5,18.68 9.13,18.93L9.5,21.58C9.54,21.82 9.75,22 10,22H14C14.25,22 14.46,21.82 14.5,21.58L14.87,18.93C15.5,18.67 16.04,18.34 16.56,17.94L19.05,18.95C19.27,19.03 19.54,18.95 19.66,18.73L21.66,15.27C21.78,15.05 21.73,14.78 21.54,14.63L19.43,12.97Z";
 
 // Inline icons: ha-icon may not be defined when the card runs in a custom panel
 // that was opened before Lovelace loaded.
@@ -47,6 +69,11 @@ const EYE_PATH =
   "M12,9A3,3 0 0,0 9,12A3,3 0 0,0 12,15A3,3 0 0,0 15,12A3,3 0 0,0 12,9M12,17A5,5 0 0,1 7,12A5,5 0 0,1 12,7A5,5 0 0,1 17,12A5,5 0 0,1 12,17M12,4.5C7,4.5 2.73,7.61 1,12C2.73,16.39 7,19.5 12,19.5C17,19.5 21.27,16.39 23,12C21.27,7.61 17,4.5 12,4.5Z";
 const EYE_OFF_PATH =
   "M11.83,9L15,12.16C15,12.11 15,12.05 15,12A3,3 0 0,0 12,9C11.94,9 11.89,9 11.83,9M7.53,9.8L9.08,11.35C9.03,11.56 9,11.77 9,12A3,3 0 0,0 12,15C12.22,15 12.44,14.97 12.65,14.92L14.2,16.47C13.53,16.8 12.79,17 12,17A5,5 0 0,1 7,12C7,11.21 7.2,10.47 7.53,9.8M2,4.27L4.28,6.55L4.73,7C3.08,8.3 1.78,10 1,12C2.73,16.39 7,19.5 12,19.5C13.55,19.5 15.03,19.2 16.38,18.66L16.81,19.08L19.73,22L21,20.73L3.27,3M12,7A5,5 0 0,1 17,12C17,12.64 16.87,13.26 16.64,13.82L19.57,16.75C21.07,15.5 22.27,13.86 23,12C21.27,7.61 17,4.5 12,4.5C10.6,4.5 9.26,4.75 8,5.2L10.17,7.35C10.74,7.13 11.35,7 12,7Z";
+function gearIcon() {
+  return html`<svg class="gear" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+    ${svg`<path fill="currentColor" d=${GEAR_PATH}></path>`}
+  </svg>`;
+}
 function eyeIcon(off: boolean) {
   return html`<svg class="eye" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
     ${svg`<path fill="currentColor" d=${off ? EYE_OFF_PATH : EYE_PATH}></path>`}
@@ -89,6 +116,11 @@ const FIELD_SPECS: Record<string, FieldSpec> = {
   },
   count: {
     validate: (raw, st) => validateCount(raw, st),
+    same: (v, st) => v === String(Number(valueOf(st))),
+    call: (v) => ["number", "set_value", { value: Number(v) }],
+  },
+  minutes: {
+    validate: (raw, st) => validateMinutes(raw, st),
     same: (v, st) => v === String(Number(valueOf(st))),
     call: (v) => ["number", "set_value", { value: Number(v) }],
   },
@@ -135,7 +167,13 @@ export class KeymasterLockCard extends LitElement {
     _busy: { state: true },
     _revealed: { state: true },
     _confirmReset: { state: true },
+    _confirmLockReset: { state: true },
+    _view: { state: true },
+    _leaveTarget: { state: true },
+    _cfgOpen: { state: true },
+    _refreshError: { state: true },
     _childVersion: { state: true },
+    _flowVersion: { state: true },
     _failedSlots: { state: true },
   };
 
@@ -159,7 +197,28 @@ export class KeymasterLockCard extends LitElement {
   private _busy: Record<string, boolean> = {};
   private _revealed = false;
   private _confirmReset = false;
+  private _confirmLockReset = false;
+  /** Which tab is showing: a code slot (the default) or Settings. */
+  private _view: "slot" | "settings" = "slot";
+  /** Set while the "unsaved configuration" prompt waits for an answer. */
+  private _leaveTarget?: "settings" | number | "exit";
+  /** Resolves requestLeave() once the user has answered the unsaved-configuration prompt. */
+  private _leaveDone?: (ok: boolean) => void;
+  private _cfgOpen = true;
+  private _refreshError = "";
+  private _badges: BadgeEntities = {};
+  private _reloadId = 0;
+  private _flow = new ConfigFlowSession(
+    () => this.hass,
+    () => this._meta?.config_entry_id,
+    // A reactive counter, not a bare requestUpdate(): shouldUpdate would skip a
+    // render batched with a plain hass update.
+    () => {
+      this._flowVersion++;
+    },
+  );
   private _childVersion = 0;
+  private _flowVersion = 0;
   /** Slots whose background save (started by leaving the slot) failed. */
   private _failedSlots: number[] = [];
   /** Which field kind and slot each draft belongs to, recorded when typed. */
@@ -203,9 +262,21 @@ export class KeymasterLockCard extends LitElement {
     return { columns: 12, min_columns: 6, rows: "auto" };
   }
 
+  public connectedCallback(): void {
+    super.connectedCallback();
+    // A re-attached card on Settings starts its configuration flow again.
+    this._flowVersion++;
+  }
+
   public disconnectedCallback(): void {
     super.disconnectedCallback();
     this._remask();
+    // Unsaved configuration can only be dropped here: never submitted on its own.
+    this._flow.abandon();
+    this._leaveTarget = undefined;
+    this._leaveDone?.(false);
+    this._leaveDone = undefined;
+    this._reloadId++;
     // Navigating away (panel lock switch, sidebar) must not lose typed values.
     // Invalid drafts can only be dropped here.
     this._flushDrafts({ refuseInvalid: false, alert: false });
@@ -223,6 +294,13 @@ export class KeymasterLockCard extends LitElement {
     // Send what the user typed before dropping it (to the original entities).
     this._flushDrafts({ refuseInvalid: false, alert: false });
     this._loadId++;
+    this._reloadId++;
+    this._flow.abandon();
+    this._view = "slot";
+    this._closeLeave(false);
+    this._confirmLockReset = false;
+    this._refreshError = "";
+    this._badges = {};
     this._failedSlots = [];
     this._draftInfo.clear();
     this._status = "idle";
@@ -262,25 +340,10 @@ export class KeymasterLockCard extends LitElement {
       if (id !== this._loadId) {
         return; // config changed while loading; ignore stale result
       }
-      const lock = resolveEntities(
-        registry,
-        meta.config_entry_id,
-        meta.slot_start,
-        meta.slot_count,
-      );
-      const ids: string[] = lock.connected ? [lock.connected] : [];
-      for (const s of lock.slots.values()) {
-        for (const v of Object.values(s)) {
-          if (typeof v === "string" && v.includes(".")) {
-            ids.push(v);
-          }
-        }
-        for (const d of s.days) {
-          ids.push(...Object.values(d).filter((x): x is string => !!x));
-        }
-      }
+      const { lock, ids } = this._buildLock(meta, registry);
       this._meta = meta;
       this._lock = lock;
+      this._badges = badgeEntities(meta.badges);
       this._relevantIds = ids;
       if (!lock.slots.has(this._selected)) {
         this._selected = meta.slot_start;
@@ -296,8 +359,145 @@ export class KeymasterLockCard extends LitElement {
     }
   }
 
+  /** Map the registry to entities and list every entity this card renders. */
+  private _buildLock(
+    meta: KeymasterViewMetadataResponse,
+    registry: RegistryEntry[],
+  ): { lock: LockEntities; ids: string[] } {
+    const lock = resolveEntities(registry, meta.config_entry_id, meta.slot_start, meta.slot_count);
+    const ids: string[] = [
+      lock.connected,
+      lock.autolockEnabled,
+      lock.autolockDay,
+      lock.autolockNight,
+      lock.retryLock,
+      lock.lockNotifications,
+      lock.doorNotifications,
+      lock.autolockTimer,
+      lock.parentName,
+      lock.resetLock,
+      ...statusEntityIds(lock, badgeEntities(meta.badges)),
+    ].filter((x): x is string => !!x);
+    for (const s of lock.slots.values()) {
+      for (const v of Object.values(s)) {
+        if (typeof v === "string" && v.includes(".")) {
+          ids.push(v);
+        }
+      }
+      for (const d of s.days) {
+        ids.push(...Object.values(d).filter((x): x is string => !!x));
+      }
+    }
+    return { lock, ids: [...new Set(ids)] };
+  }
+
   private _retry(): void {
     this._status = "idle";
+  }
+
+  /** What the card's entities and metadata look like, to tell whether a reload changed anything. */
+  private _signature(
+    meta: KeymasterViewMetadataResponse,
+    ids: string[],
+  ): string {
+    return JSON.stringify([
+      meta.title,
+      meta.slot_start,
+      meta.slot_count,
+      meta.badges,
+      [...ids].sort(),
+    ]);
+  }
+
+  /** Put freshly loaded data on screen. Drafts are left alone. */
+  private _swapIn(meta: KeymasterViewMetadataResponse, registry: RegistryEntry[]): void {
+    const { lock, ids } = this._buildLock(meta, registry);
+    this._meta = meta;
+    this._lock = lock;
+    this._badges = badgeEntities(meta.badges);
+    this._relevantIds = ids;
+    if (!lock.slots.has(this._selected)) {
+      // Slots shrank (or moved): fall back to the first one that is left.
+      this._selected = [...lock.slots.keys()][0] ?? meta.slot_start;
+    }
+    this._childEls = new Map();
+    this._childErrors = new Map();
+    this._childLoading = new Set();
+    this._childVersion++;
+  }
+
+  /**
+   * After Configuration was saved Home Assistant reloads the lock, so the
+   * entities come and go for a moment (and new ones, such as added slots, appear
+   * a little later). Fetch metadata and registry again by entry id: swap them in
+   * as soon as the lock is connected, then keep checking through the remaining
+   * delays and swap again, silently, if anything changed. The loading state is
+   * never shown and typed drafts are never touched.
+   */
+  private async _refreshAfterSave(): Promise<void> {
+    const entryId = this._meta?.config_entry_id;
+    if (!entryId) {
+      return;
+    }
+    const id = ++this._reloadId;
+    const loadId = this._loadId;
+    this._refreshError = "";
+    const stale = () => id !== this._reloadId || loadId !== this._loadId || !this.isConnected;
+    let fallback: { meta: KeymasterViewMetadataResponse; registry: RegistryEntry[] } | undefined;
+    let applied = false;
+    let current = this._meta ? this._signature(this._meta, this._relevantIds) : "";
+    for (const wait of reloadTiming.delaysMs) {
+      await new Promise((r) => setTimeout(r, wait));
+      const hass = this.hass;
+      if (stale() || !hass) {
+        return;
+      }
+      try {
+        const meta = await hass.callWS<KeymasterViewMetadataResponse>({
+          type: `${DOMAIN}/get_view_metadata`,
+          config_entry_id: entryId,
+        });
+        const registry = await hass.callWS<RegistryEntry[]>({
+          type: "config/entity_registry/list",
+        });
+        if (stale()) {
+          return;
+        }
+        fallback = { meta, registry };
+        const ready = resolveEntities(
+          registry,
+          meta.config_entry_id,
+          meta.slot_start,
+          meta.slot_count,
+        ).connected;
+        if (!ready) {
+          continue;
+        }
+        const next = this._signature(meta, this._buildLock(meta, registry).ids);
+        if (!applied || next !== current) {
+          this._swapIn(meta, registry);
+          current = next;
+          applied = true;
+        }
+      } catch {
+        // Entry not found yet, or the reload is still running: try again.
+      }
+    }
+    if (stale()) {
+      return;
+    }
+    if (!applied) {
+      if (!fallback) {
+        this._refreshError =
+          "Saved, but this card couldn't refresh. Reload the page to see the latest.";
+        return;
+      }
+      this._swapIn(fallback.meta, fallback.registry);
+    }
+    // Fresh defaults for the form, now that the new configuration is live.
+    if (this._view === "settings" && !this._flow.dirty && !this._flow.saving) {
+      void this._flow.start({ silent: true, keepEdits: true });
+    }
   }
 
   protected shouldUpdate(changed: PropertyValues): boolean {
@@ -311,7 +511,8 @@ export class KeymasterLockCard extends LitElement {
       const old = changed.get("hass") as HomeAssistant | undefined;
       const now = this.hass;
       if (old && now) {
-        const stateChanged = this._relevantIds.some(
+        const script = this._flow.known ? notifyScript(this._flow.known)?.entityId : undefined;
+        const stateChanged = (script ? [...this._relevantIds, script] : this._relevantIds).some(
           (id) => old.states[id] !== now.states[id],
         );
         const other =
@@ -337,13 +538,15 @@ export class KeymasterLockCard extends LitElement {
         }
       }
     }
-    if (
-      this._status === "ready" &&
-      this._lock?.isChild &&
-      this._meta &&
-      this._config
-    ) {
-      void this._ensureChild(this._selected);
+    if (this._status === "ready" && this._lock && this._meta && this._config) {
+      if (this._onSettings) {
+        // Started when Settings is first shown, never on card load, and only for admins.
+        if (this.isConnected && this._isAdmin && this._flow.phase === "idle" && this.hass?.callApi) {
+          void this._flow.start();
+        }
+      } else if (this._lock.isChild) {
+        void this._ensureChild(this._selected);
+      }
     }
   }
 
@@ -360,6 +563,16 @@ export class KeymasterLockCard extends LitElement {
 
   private get _isAdmin(): boolean {
     return Boolean(this.hass?.user?.is_admin);
+  }
+
+  /** Settings is showing: chosen, or the only tab there is (a lock with no slots). */
+  private get _onSettings(): boolean {
+    return this._view === "settings" || (this._status === "ready" && !this._lock?.slots.size);
+  }
+
+  /** What drafts and failures are filed under: a slot number, or SETTINGS_TAB. */
+  private get _tabId(): number {
+    return this._onSettings ? SETTINGS_TAB : this._selected;
   }
 
   private _st(id: string | undefined): StateLike | undefined {
@@ -472,7 +685,7 @@ export class KeymasterLockCard extends LitElement {
       clearTimeout(pending.timer);
       this._settle.delete(entityId);
     }
-    this._draftInfo.set(entityId, { kind, slot: this._selected });
+    this._draftInfo.set(entityId, { kind, slot: this._tabId });
     this._setDraft(entityId, (ev.target as HTMLInputElement).value);
     this._setError(entityId);
   }
@@ -541,14 +754,14 @@ export class KeymasterLockCard extends LitElement {
       this._setError(entityId);
       return;
     }
-    const slot = this._draftInfo.get(entityId)?.slot ?? this._selected;
+    const slot = this._draftInfo.get(entityId)?.slot ?? this._tabId;
     const gen = this._loadId;
     const [domain, service, data] = j.spec.call(j.value);
     const ok = await this._service(domain, service, entityId, data);
     if (!ok) {
       this._setDraft(entityId); // restore the real value
       // The user may have switched slots while this was in flight.
-      if (gen === this._loadId && this._selected !== slot) {
+      if (gen === this._loadId && this._tabId !== slot) {
         this._noteFailedSlot(slot);
       }
       return;
@@ -591,7 +804,7 @@ export class KeymasterLockCard extends LitElement {
     for (const { id, slot, value, spec } of sends) {
       const [domain, service, data] = spec.call(value);
       void this._service(domain, service, id, data).then((ok) => {
-        if (!ok && opts.alert && gen === this._loadId && this._selected !== slot) {
+        if (!ok && opts.alert && gen === this._loadId && this._tabId !== slot) {
           this._noteFailedSlot(slot);
         }
       });
@@ -605,17 +818,27 @@ export class KeymasterLockCard extends LitElement {
     }
   }
 
-  private async _pressReset(entityId: string | undefined): Promise<void> {
+  private async _pressReset(entityId: string | undefined, which: "slot" | "lock"): Promise<void> {
     if (!entityId) {
       return;
     }
     await this._service("button", "press", entityId);
-    this._confirmReset = false;
+    if (which === "lock") {
+      this._confirmLockReset = false;
+    } else {
+      this._confirmReset = false;
+    }
   }
 
-  /** Returns false when the switch was refused because a draft is invalid. */
-  private _selectSlot(slot: number): boolean {
-    if (slot === this._selected) {
+  /**
+   * Go to a tab ("settings" or a slot number). Returns false when it stayed:
+   * an invalid draft keeps the user where it is with its error shown, and
+   * unsaved configuration asks what to do first.
+   */
+  private _selectTab(target: "settings" | number, force = false): boolean {
+    const leavingSettings = this._onSettings;
+    const same = target === "settings" ? leavingSettings : !leavingSettings && target === this._selected;
+    if (same) {
       return true;
     }
     // Valid edits are sent to their own entities first; an invalid one keeps
@@ -623,18 +846,121 @@ export class KeymasterLockCard extends LitElement {
     if (!this._flushDrafts({ refuseInvalid: true, alert: true })) {
       return false;
     }
-    // Nothing in progress may follow the user into another slot.
-    this._selected = slot;
-    this._failedSlots = this._failedSlots.filter((n) => n !== slot);
+    if (leavingSettings && !force) {
+      if (this._flow.saving) {
+        return false;
+      }
+      if (this._flow.dirty) {
+        this._leaveDone?.(false);
+        this._leaveDone = undefined;
+        this._leaveTarget = target;
+        void this._focusLeavePrompt();
+        return false;
+      }
+    }
+    // Nothing in progress may follow the user into another tab.
+    this._closeLeave(false);
+    if (leavingSettings) {
+      this._flow.abandon();
+    }
+    this._view = target === "settings" ? "settings" : "slot";
+    if (target !== "settings") {
+      this._selected = target;
+    }
+    this._failedSlots = this._failedSlots.filter((n) => n !== (target === "settings" ? SETTINGS_TAB : target));
     this._drafts = {};
     this._draftInfo.clear();
     this._errors = {};
     this._confirmReset = false;
+    this._confirmLockReset = false;
     for (const { timer } of this._settle.values()) {
       clearTimeout(timer);
     }
     this._settle.clear();
     this._remask();
+    return true;
+  }
+
+  private async _focusLeavePrompt(): Promise<void> {
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLElement>(".leave button")?.focus();
+  }
+
+  /**
+   * For a host (the panel's lock picker) that is about to remove this card:
+   * resolves true when it may go. With unsaved configuration edits the same
+   * Save / Discard / Stay prompt is shown; Stay or a failed save resolves false.
+   */
+  public requestLeave(): Promise<boolean> {
+    if (!this._onSettings || this._flow.saving) {
+      return Promise.resolve(!this._flow.saving);
+    }
+    if (!this._flow.dirty) {
+      return Promise.resolve(true);
+    }
+    this._leaveDone?.(false);
+    this._leaveTarget = "exit";
+    void this._focusLeavePrompt();
+    return new Promise((resolve) => {
+      this._leaveDone = resolve;
+    });
+  }
+
+  private _closeLeave(ok: boolean): void {
+    const done = this._leaveDone;
+    this._leaveDone = undefined;
+    this._leaveTarget = undefined;
+    done?.(ok);
+  }
+
+  /** Answer the "unsaved configuration" prompt. */
+  private async _answerLeave(answer: "save" | "discard" | "stay"): Promise<void> {
+    const target = this._leaveTarget;
+    if (target === undefined) {
+      return;
+    }
+    if (answer === "stay") {
+      this._closeLeave(false);
+      return;
+    }
+    if (answer === "save" && !(await this._saveConfig())) {
+      if (target === "exit") {
+        this._closeLeave(false); // the form shows why; the host stays put
+      }
+      return; // tab switch: stay; the form shows why
+    }
+    if (this._leaveTarget !== target) {
+      return;
+    }
+    if (target === "exit") {
+      this._closeLeave(true);
+    } else {
+      this._selectTab(target, true);
+    }
+  }
+
+  /** Save the Configuration form; on success announce it and reload the lock. */
+  private async _saveConfig(): Promise<boolean> {
+    const result = await this._flow.save();
+    if (result !== "saved") {
+      if (result === "invalid") {
+        await this.updateComplete;
+        this.renderRoot
+          .querySelector<HTMLElement>('.cfg [aria-invalid="true"]')
+          ?.focus();
+      }
+      return false;
+    }
+    const entryId = this._meta?.config_entry_id;
+    // Names live in the config entry, so a panel's lock list can refresh right away.
+    this.dispatchEvent(
+      new CustomEvent(CONFIG_CHANGED_EVENT, {
+        bubbles: true,
+        composed: true,
+        detail: { config_entry_id: entryId },
+      }),
+    );
+    void this._refreshAfterSave();
     return true;
   }
 
@@ -644,29 +970,34 @@ export class KeymasterLockCard extends LitElement {
   }
 
   private async _onTabKey(ev: KeyboardEvent): Promise<void> {
-    const slots = [...(this._lock?.slots.keys() ?? [])];
-    const i = slots.indexOf(this._selected);
+    // Settings comes first, then the code slots.
+    const tabs: Array<"settings" | number> = ["settings", ...(this._lock?.slots.keys() ?? [])];
+    const i = this._onSettings ? 0 : tabs.indexOf(this._selected);
     let next = i;
     switch (ev.key) {
       case "ArrowRight":
       case "ArrowDown":
-        next = (i + 1) % slots.length;
+        next = (i + 1) % tabs.length;
         break;
       case "ArrowLeft":
       case "ArrowUp":
-        next = (i - 1 + slots.length) % slots.length;
+        next = (i - 1 + tabs.length) % tabs.length;
         break;
       case "Home":
         next = 0;
         break;
       case "End":
-        next = slots.length - 1;
+        next = tabs.length - 1;
         break;
       default:
         return;
     }
     ev.preventDefault();
-    this._selectSlot(slots[next]); // if refused, focus stays on the current tab
+    if (!this._selectTab(tabs[next])) {
+      // Refused: an invalid draft keeps its own focus below, and an unsaved
+      // configuration prompt has already taken focus. Don't steal it back.
+      return;
+    }
     await this.updateComplete;
     this.renderRoot
       .querySelector<HTMLElement>('[role="tab"][tabindex="0"]')
@@ -758,31 +1089,79 @@ export class KeymasterLockCard extends LitElement {
         : nothing}
       ${this._failedSlots.length
         ? html`<div class="alert" role="alert">
-            <div>
-              ${`Couldn't save your change to ${this._failedSlots.length === 1 ? "slot" : "slots"} ${this._failedSlots.join(", ")}. Open it to check and try again.`}
-            </div>
+            <div>${this._failedText()}</div>
             <button class="btn" type="button" @click=${() => (this._failedSlots = [])}>
               Dismiss
             </button>
           </div>`
         : nothing}
+      ${this._refreshError
+        ? html`<div class="alert" role="alert">
+            <div>${this._refreshError}</div>
+            <button class="btn" type="button" @click=${() => void this._refreshAfterSave()}>
+              Retry
+            </button>
+          </div>`
+        : nothing}
       ${this._renderTabs(lock)}
-      ${slot
+      ${this._onSettings
         ? html`<div
             class="panel"
             role="tabpanel"
             id="panel"
-            aria-labelledby="tab-${slot.slot}"
+            aria-labelledby="tab-settings"
             tabindex="0"
           >
-            ${keyed(slot.slot, lock.isChild ? this._renderChild(slot) : this._renderSlot(slot))}
+            ${keyed("settings", this._renderSettings(lock, title))}
           </div>`
-        : html`<div class="note">This lock has no code slots.</div>`}
+        : slot
+          ? html`<div
+              class="panel"
+              role="tabpanel"
+              id="panel"
+              aria-labelledby="tab-${slot.slot}"
+              tabindex="0"
+            >
+              ${keyed(slot.slot, lock.isChild ? this._renderChild(slot) : this._renderSlot(slot))}
+            </div>`
+          : nothing}
     `;
   }
 
+  private _failedText(): string {
+    const slots = this._failedSlots.filter((n) => n !== SETTINGS_TAB);
+    const parts: string[] = [];
+    if (this._failedSlots.includes(SETTINGS_TAB)) {
+      parts.push("Settings");
+    }
+    if (slots.length) {
+      parts.push(`${slots.length === 1 ? "slot" : "slots"} ${slots.join(", ")}`);
+    }
+    return `Couldn't save your change to ${parts.join(" and ")}. Open ${
+      this._failedSlots.length === 1 ? "it" : "them"
+    } to check and try again.`;
+  }
+
   private _renderTabs(lock: LockEntities) {
-    return html`<div class="tabs" role="tablist" aria-label="Code slots" @keydown=${this._onTabKey}>
+    const onSettings = this._onSettings;
+    return html`<div class="tabs" role="tablist" aria-label="Settings and code slots" @keydown=${this._onTabKey}>
+      <button
+        type="button"
+        role="tab"
+        id="tab-settings"
+        class="tab settings-tab ${onSettings ? "selected" : ""}"
+        aria-selected=${onSettings ? "true" : "false"}
+        aria-controls="panel"
+        tabindex=${onSettings ? "0" : "-1"}
+        @click=${() => {
+          if (!this._selectTab("settings")) {
+            void this._focusInvalid();
+          }
+        }}
+      >
+        ${gearIcon()}
+        <span class="tab-label">Settings</span>
+      </button>
       ${[...lock.slots.values()].map((s) => {
         const label = tabLabel(s, this._states);
         const enabled = isOn(this._st(s.enabled));
@@ -790,7 +1169,7 @@ export class KeymasterLockCard extends LitElement {
         const hasPin = !!valueOf(this._st(s.pin));
         const cue = enabled ? "on" : hasName || hasPin ? "off" : "empty";
         const cueText = enabled ? "enabled" : cue === "off" ? "disabled" : "empty";
-        const selected = s.slot === this._selected;
+        const selected = !onSettings && s.slot === this._selected;
         return html`<button
           type="button"
           role="tab"
@@ -801,7 +1180,7 @@ export class KeymasterLockCard extends LitElement {
           aria-label="${label}, slot ${s.slot}, ${cueText}"
           tabindex=${selected ? "0" : "-1"}
           @click=${() => {
-            if (!this._selectSlot(s.slot)) {
+            if (!this._selectTab(s.slot)) {
               void this._focusInvalid();
             }
           }}
@@ -925,19 +1304,12 @@ export class KeymasterLockCard extends LitElement {
     );
     const active = this._st(slot.active);
     const lastUsed = this._st(slot.lastUsed);
-    const synced = valueOf(this._st(slot.synced));
+    const synced = this._st(slot.synced);
     const pinState = this._st(slot.pin);
     const pinHidden = pinState?.attributes?.mode === "password";
     const canReveal = !pinHidden || this._isAdmin;
     const pinValue = valueOf(pinState);
     const nameValue = valueOf(this._st(slot.name));
-    const lastUsedText = !lastUsed
-      ? "—"
-      : lastUsed.state === "unavailable"
-        ? "—"
-        : lastUsed.state === "unknown"
-          ? "Never"
-          : formatInZone(lastUsed.state, this._tz, this.hass?.locale?.language) || "—";
     return html`
       <div class="section">
         <div class="fields">
@@ -978,9 +1350,9 @@ export class KeymasterLockCard extends LitElement {
         </div>
         ${this._fieldError(slot.enabled, slot.notifications)}
         <dl class="facts">
-          <div><dt>Active now</dt><dd>${isUsable(active) ? (active.state === "on" ? "Yes" : "No") : "—"}</dd></div>
-          <div><dt>Last used</dt><dd>${lastUsedText}</dd></div>
-          <div><dt>Sync</dt><dd>${synced || "—"}</dd></div>
+          <div><dt>Active now</dt><dd>${activeText(active)}</dd></div>
+          <div><dt>Last used</dt><dd>${lastUsedText(lastUsed, this._tz, this.hass?.locale?.language)}</dd></div>
+          <div><dt>Sync</dt><dd>${syncText(synced)}</dd></div>
         </dl>
       </div>
       ${vis.uses || vis.dateRange || vis.weekly || hidden.length
@@ -1001,6 +1373,236 @@ export class KeymasterLockCard extends LitElement {
         : nothing}
       ${slot.reset ? this._renderReset(slot) : nothing}
     `;
+  }
+
+  /* ------------------------------- Settings -------------------------------- */
+
+  private _renderSettings(lock: LockEntities, title: string) {
+    const tiles = statusTiles(lock, this._badges, this._states, this._tz, this.hass?.locale?.language);
+    const autolockOn = isOn(this._st(lock.autolockEnabled));
+    const showAutolock = !!lock.autolockEnabled && !!this._st(lock.autolockEnabled);
+    const warning = this._isAdmin
+      ? notifyWarning(notifyScript(this._flow.known), this._states)
+      : undefined;
+    const hasNotif = !!(lock.lockNotifications || lock.doorNotifications);
+    return html`
+      ${this._leaveTarget !== undefined ? this._renderLeave() : nothing}
+      ${tiles.length
+        ? html`<div class="section">
+            <h3 class="h3">Status</h3>
+            <dl class="tiles">
+              ${tiles.map(
+                (t) =>
+                  html`<div class="tile"><dt>${t.label}</dt><dd>${t.value}</dd></div>`,
+              )}
+            </dl>
+          </div>`
+        : nothing}
+      ${showAutolock
+        ? html`<div class="section">
+            <h3 class="h3">Auto lock</h3>
+            ${this._switch("Lock automatically", lock.autolockEnabled)}
+            ${this._fieldError(lock.autolockEnabled)}
+            ${autolockOn
+              ? html`<div class="fields">
+                  ${this._minutesField("Daytime delay (minutes)", lock.autolockDay)}
+                  ${this._minutesField("Night delay (minutes)", lock.autolockNight)}
+                </div>
+                ${lock.retryLock && this._st(lock.retryLock)
+                  ? html`${this._switch("Retry if the door was open", lock.retryLock)}${this._fieldError(
+                      lock.retryLock,
+                    )}`
+                  : nothing}`
+              : nothing}
+          </div>`
+        : nothing}
+      ${hasNotif
+        ? html`<div class="section">
+            <h3 class="h3">Notifications</h3>
+            <div class="switches">
+              ${lock.lockNotifications && this._st(lock.lockNotifications)
+                ? this._switch("Lock and unlock", lock.lockNotifications)
+                : nothing}
+              ${lock.doorNotifications && this._st(lock.doorNotifications)
+                ? this._switch("Door open and close", lock.doorNotifications)
+                : nothing}
+            </div>
+            ${this._fieldError(lock.lockNotifications, lock.doorNotifications)}
+            ${this._warn(warning)}
+          </div>`
+        : warning
+          ? html`<div class="section">${this._warn(warning)}</div>`
+          : nothing}
+      ${this._renderSlotTable(lock)}
+      ${this._isAdmin ? this._renderConfiguration() : nothing}
+      ${lock.resetLock ? this._renderLockReset(lock, title) : nothing}
+    `;
+  }
+
+  private _minutesField(label: string, id: string | undefined) {
+    const st = id ? this._st(id) : undefined;
+    if (!id || !st) {
+      return nothing;
+    }
+    // A state that isn't a number (unknown, unavailable) shows blank, not "0".
+    const raw = st.state.trim();
+    const n = raw === "" ? NaN : Number(raw);
+    const attr = (k: string, fallback: number) => {
+      const v = Number(st.attributes?.[k]);
+      return Number.isFinite(v) ? v : fallback;
+    };
+    return html`<div class="field">
+      <label class="lbl">${label}</label>
+      ${this._input(id, "minutes", label, {
+        type: "number",
+        value: Number.isFinite(n) ? String(n) : "",
+      })}
+      <div class="hint">Whole minutes, ${attr("min", 1)} to ${attr("max", 1440)}.</div>
+      ${this._saveState(id)}${this._fieldError(id)}
+    </div>`;
+  }
+
+  private _renderSlotTable(lock: LockEntities) {
+    const locale = this.hass?.locale?.language;
+    const slots = [...lock.slots.values()];
+    return html`<div class="section">
+      <h3 class="h3">All code slots</h3>
+      ${slots.length
+        ? html`<table class="slots">
+            <thead>
+              <tr>
+                <th scope="col">Slot</th>
+                <th scope="col">Active</th>
+                <th scope="col">Sync</th>
+                <th scope="col">Last used</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${slots.map((s) => {
+                const label = tabLabel(s, this._states);
+                return html`<tr>
+                  <th scope="row">
+                    <button
+                      type="button"
+                      class="link slot-link"
+                      @click=${() => {
+                        if (!this._selectTab(s.slot)) {
+                          void this._focusInvalid();
+                        }
+                      }}
+                    >
+                      ${label === String(s.slot) ? `Slot ${s.slot}` : `${s.slot} ${label}`}
+                    </button>
+                  </th>
+                  <td data-label="Active">${activeText(this._st(s.active))}</td>
+                  <td data-label="Sync">${syncText(this._st(s.synced))}</td>
+                  <td data-label="Last used">
+                    ${lastUsedText(this._st(s.lastUsed), this._tz, locale)}
+                  </td>
+                </tr>`;
+              })}
+            </tbody>
+          </table>`
+        : html`<div class="note">This lock has no code slots.</div>`}
+    </div>`;
+  }
+
+  private _renderLeave() {
+    return html`<div class="alert leave" role="alertdialog" aria-label="Unsaved configuration">
+      <span>You have configuration changes that aren't saved.</span>
+      <button type="button" class="btn" @click=${() => void this._answerLeave("save")}>
+        Save
+      </button>
+      <button type="button" class="btn" @click=${() => void this._answerLeave("discard")}>
+        Discard
+      </button>
+      <button type="button" class="btn" @click=${() => void this._answerLeave("stay")}>
+        Stay
+      </button>
+    </div>`;
+  }
+
+  private _renderConfiguration() {
+    const f = this._flow;
+    const problems = f.problems();
+    const disabled = f.saving;
+    return html`<details
+      class="section cfg"
+      ?open=${this._cfgOpen}
+      @toggle=${(e: Event) => (this._cfgOpen = (e.target as HTMLDetailsElement).open)}
+    >
+      <summary class="h3">Configuration</summary>
+      ${f.phase === "error"
+        ? html`<div class="alert" role="alert">
+            <div>
+              ${f.loadError || "Couldn't load the configuration."} You can also use
+              <a href="/config/integrations/integration/keymaster">the Keymaster integration page</a>.
+            </div>
+            <button class="btn" type="button" @click=${() => f.retry()}>Retry</button>
+          </div>`
+        : f.phase !== "ready"
+          ? html`<div class="note" role="status">Loading configuration…</div>`
+          : html`<div class="fields">
+                ${f.fields.map((field) =>
+                  renderConfigField(field, f.values, problems[field.name], disabled, (n, v) =>
+                    f.setValue(n, v),
+                  ),
+                )}
+              </div>
+              ${renderUnsupportedNote(f.fields)}
+              ${f.formError ? html`<div class="err" role="alert">${f.formError}</div>` : nothing}
+              <div class="cfg-actions">
+                <button
+                  type="button"
+                  class="btn primary"
+                  ?disabled=${disabled || !f.dirty}
+                  @click=${() => void this._saveConfig()}
+                >
+                  Save configuration
+                </button>
+                ${f.saving
+                  ? html`<span class="pending" role="status">Saving…</span>`
+                  : f.dirty
+                    ? html`<span class="pending" role="status">Not saved yet</span>`
+                    : f.saved
+                      ? html`<span class="pending" role="status">Saved</span>`
+                      : nothing}
+              </div>
+              <div class="hint">Saving reloads this lock, which can take a few seconds.</div>`}
+    </details>`;
+  }
+
+  private _renderLockReset(lock: LockEntities, title: string) {
+    const disabled = !this._writable(lock.resetLock);
+    return html`<div class="section reset">
+      ${this._confirmLockReset
+        ? html`<div class="confirm" role="alertdialog" aria-label="Confirm reset lock">
+            <span
+              >Reset ${title}? This clears every name, PIN and limit, and turns off auto lock and
+              notifications.</span
+            >
+            <button
+              type="button"
+              class="btn danger"
+              ?disabled=${disabled}
+              @click=${() => void this._pressReset(lock.resetLock, "lock")}
+            >
+              Yes, reset
+            </button>
+            <button type="button" class="btn" @click=${() => (this._confirmLockReset = false)}>
+              Cancel
+            </button>
+          </div>`
+        : html`<button
+            type="button"
+            class="btn danger-outline"
+            ?disabled=${disabled}
+            @click=${() => (this._confirmLockReset = true)}
+          >
+            Reset lock
+          </button>`}
+      ${this._fieldError(lock.resetLock)}
+    </div>`;
   }
 
   private _warn(text: string | undefined) {
@@ -1171,7 +1773,7 @@ export class KeymasterLockCard extends LitElement {
               type="button"
               class="btn danger"
               ?disabled=${disabled}
-              @click=${() => void this._pressReset(slot.reset)}
+              @click=${() => void this._pressReset(slot.reset, "slot")}
             >
               Yes, reset
             </button>
@@ -1419,6 +2021,11 @@ export class KeymasterLockCard extends LitElement {
       border: none;
       cursor: pointer;
     }
+    .sw-label {
+      text-align: left;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
     .row-sw {
       width: 100%;
       min-height: 40px;
@@ -1594,6 +2201,91 @@ export class KeymasterLockCard extends LitElement {
       justify-content: flex-end;
       gap: 8px;
     }
+    .tab.settings-tab {
+      margin-right: 10px;
+    }
+    .gear {
+      flex: none;
+    }
+    .tiles {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
+      gap: 8px;
+      margin: 0;
+    }
+    .tile {
+      min-width: 0;
+      padding: 8px 10px;
+      border: 1px solid var(--divider-color);
+      border-radius: 8px;
+      background: var(--secondary-background-color);
+    }
+    .tile dt {
+      font-size: var(--ha-font-size-s, 12px);
+      color: var(--secondary-text-color);
+    }
+    .tile dd {
+      margin: 2px 0 0;
+      overflow-wrap: anywhere;
+    }
+    .slots {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .slots th,
+    .slots td {
+      padding: 6px 8px 6px 0;
+      text-align: left;
+      font-weight: normal;
+      overflow-wrap: anywhere;
+    }
+    .slots thead th {
+      font-size: var(--ha-font-size-s, 12px);
+      color: var(--secondary-text-color);
+    }
+    .slots tbody tr {
+      border-top: 1px solid var(--divider-color);
+    }
+    .slot-link {
+      text-align: left;
+      overflow-wrap: anywhere;
+    }
+    .leave {
+      position: sticky;
+      top: 0;
+    }
+    .cfg > summary {
+      cursor: pointer;
+      margin-bottom: 8px;
+    }
+    .cfg-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+      margin-top: 12px;
+    }
+    .cfg-actions .pending {
+      margin-top: 0;
+    }
+    .btn.primary {
+      color: var(--text-primary-color, #fff);
+      background: var(--primary-color);
+      border-color: var(--primary-color);
+    }
+    .cfg select.input {
+      max-width: 100%;
+    }
+    .cfg a {
+      color: var(--primary-color);
+    }
+    .alert,
+    .warn,
+    .err,
+    .hint,
+    .note {
+      overflow-wrap: anywhere;
+    }
     @container (max-width: 440px) {
       .card {
         padding: 12px;
@@ -1620,6 +2312,32 @@ export class KeymasterLockCard extends LitElement {
       }
       .limit-body {
         padding-left: 8px;
+      }
+      .slots thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+      .slots,
+      .slots tbody,
+      .slots tr,
+      .slots th,
+      .slots td {
+        display: block;
+      }
+      .slots tr {
+        padding: 6px 0;
+      }
+      .slots td {
+        display: flex;
+        gap: 6px;
+        padding: 2px 0;
+      }
+      .slots td::before {
+        content: attr(data-label) ":";
+        color: var(--secondary-text-color);
       }
     }
   `;

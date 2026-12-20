@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HomeAssistant } from "./ha_type_stubs";
-import { KeymasterLockCard, REMASK_TIMEOUT_MS } from "./lock-card";
+import {
+  CONFIG_CHANGED_EVENT,
+  KeymasterLockCard,
+  REMASK_TIMEOUT_MS,
+  reloadTiming,
+} from "./lock-card";
 import { DAY_NAMES, RegistryEntry, uniqueIdFor } from "./lock-card-model";
 
 if (!customElements.get("keymaster-lock-card")) {
@@ -10,6 +15,11 @@ if (!customElements.get("keymaster-lock-card")) {
 
 const ENTRY = "entry1";
 const FAKE_PIN = "4826";
+
+/** The slot tabs only; the Settings tab always comes first and is skipped. */
+function slotTabs(el: KeymasterLockCard) {
+  return qa(el, '[role="tab"]').filter((t) => t.id !== "tab-settings");
+}
 
 type St = { state: string; attributes: Record<string, unknown> };
 
@@ -114,6 +124,7 @@ interface Ctx {
   states: Record<string, St>;
   callService: ReturnType<typeof vi.fn>;
   callWS: ReturnType<typeof vi.fn>;
+  callApi: ReturnType<typeof vi.fn>;
   push(changes: Record<string, St>): Promise<void>;
 }
 
@@ -127,16 +138,32 @@ async function mount(
     slots?: number;
     callService?: ReturnType<typeof vi.fn>;
     child?: boolean;
+    badges?: unknown[];
+    /** Lock-level entities: [prop, entity_id, state, attributes]. */
+    lockProps?: Array<[string, string, string, Record<string, unknown>?]>;
+    callApi?: ReturnType<typeof vi.fn>;
   } = {},
 ): Promise<Ctx> {
   const slots = opts.slots ?? 2;
   const registry = opts.registry ?? makeRegistry({ child: opts.child, slots });
+  const extraStates: Record<string, St> = {};
+  for (const [prop, id, state, attributes] of opts.lockProps ?? []) {
+    registry.push({
+      entity_id: id,
+      platform: "keymaster",
+      config_entry_id: ENTRY,
+      unique_id: uniqueIdFor(ENTRY, prop),
+      disabled_by: null,
+    });
+    extraStates[id] = { state, attributes: attributes ?? {} };
+  }
+  const callApi = opts.callApi ?? vi.fn().mockRejectedValue(new Error("no api"));
   const callWS = vi.fn(async (msg: { type: string }) => {
     if (msg.type === "keymaster/get_view_metadata") {
-      return { title: "Front Door", badges: [], config_entry_id: ENTRY, slot_start: 1, slot_count: slots };
+      return { title: "Front Door", badges: opts.badges ?? [], config_entry_id: ENTRY, slot_start: 1, slot_count: slots };
     }
     if (msg.type === "config/entity_registry/list") {
-      return registry;
+      return [...registry];
     }
     if (msg.type === "keymaster/get_section_config") {
       return { type: "grid", cards: [{ type: "markdown", content: "parent values" }] };
@@ -145,7 +172,7 @@ async function mount(
   });
   const callService = opts.callService ?? vi.fn().mockResolvedValue(undefined);
   let states = Object.fromEntries(
-    Object.entries(opts.states ?? baseStates(slots)).map(([k, v]) => [k, { entity_id: k, ...v }]),
+    Object.entries({ ...(opts.states ?? baseStates(slots)), ...extraStates }).map(([k, v]) => [k, { entity_id: k, ...v }]),
   );
   const makeHass = (): HomeAssistant =>
     ({
@@ -154,6 +181,7 @@ async function mount(
       user: { is_admin: opts.admin ?? true },
       callService,
       callWS,
+      callApi,
     }) as unknown as HomeAssistant;
 
   const el = document.createElement("keymaster-lock-card") as KeymasterLockCard;
@@ -169,6 +197,7 @@ async function mount(
     states: states as unknown as Record<string, St>,
     callService,
     callWS,
+    callApi,
     async push(changes) {
       states = {
         ...states,
@@ -284,8 +313,14 @@ describe("loading", () => {
 describe("tabs", () => {
   it("labels tabs by name or number with ARIA roles and roving tabindex", async () => {
     const c = await mount();
-    const tabs = qa(c.el, '[role="tab"]');
-    expect(tabs).toHaveLength(2);
+    const all = qa(c.el, '[role="tab"]');
+    expect(all).toHaveLength(3);
+    expect(all[0].id).toBe("tab-settings");
+    expect(all[0].textContent).toContain("Settings");
+    expect(all[0].getAttribute("aria-selected")).toBe("false");
+    expect(all[0].getAttribute("tabindex")).toBe("-1");
+    expect(all[0].querySelector("svg.gear")).toBeTruthy();
+    const tabs = all.slice(1);
     expect(tabs[0].textContent).toContain("Nate");
     expect(tabs[1].textContent!.trim()).toBe("2");
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");
@@ -304,19 +339,21 @@ describe("tabs", () => {
     };
     const selected = () =>
       qa(c.el, '[role="tab"]').findIndex((t) => t.getAttribute("aria-selected") === "true");
-    await key("ArrowRight");
+    // Tab order: Settings (0), slot 1 (1), slot 2 (2), slot 3 (3); the card opens on slot 1.
     expect(selected()).toBe(1);
-    await key("End");
+    await key("ArrowRight");
     expect(selected()).toBe(2);
+    await key("End");
+    expect(selected()).toBe(3);
     await key("ArrowRight");
     expect(selected()).toBe(0);
     await key("ArrowLeft");
-    expect(selected()).toBe(2);
+    expect(selected()).toBe(3);
     await key("Home");
     expect(selected()).toBe(0);
     await key("End");
     await c.push({ "switch.s1_notif": { state: "on", attributes: {} } });
-    expect(selected()).toBe(2);
+    expect(selected()).toBe(3);
   });
 });
 
@@ -402,7 +439,7 @@ describe("writes", () => {
     const c = await mount();
     await type(c.el, input(c.el, "Name"), "Half typed");
     await type(c.el, input(c.el, "PIN"), "5555");
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
     expect(input(c.el, "Name").value).toBe("");
     expect(input(c.el, "PIN").value).toBe("");
@@ -412,7 +449,7 @@ describe("writes", () => {
     expect(c.callService).toHaveBeenCalledTimes(2);
     expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_name", value: "Half typed" });
     expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_pin", value: "5555" });
-    qa(c.el, '[role="tab"]')[0].click();
+    slotTabs(c.el)[0].click();
     await settle(c.el);
     expect(input(c.el, "Name").value).toBe("Nate");
   });
@@ -420,7 +457,7 @@ describe("writes", () => {
   it("sends a pending valid draft when switching slots without a blur", async () => {
     const c = await mount();
     await type(c.el, input(c.el, "PIN"), "7391");
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
     expect(c.callService).toHaveBeenCalledTimes(1);
     expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_pin", value: "7391" });
@@ -431,7 +468,7 @@ describe("writes", () => {
     const pin = input(c.el, "PIN");
     await type(c.el, pin, "7391");
     pin.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await blur(c.el, pin);
     expect(c.callService).toHaveBeenCalledTimes(1);
   });
@@ -439,7 +476,7 @@ describe("writes", () => {
   it("does not send an unchanged draft when switching", async () => {
     const c = await mount();
     await type(c.el, input(c.el, "Name"), "Nate");
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
     expect(c.callService).not.toHaveBeenCalled();
   });
@@ -448,10 +485,10 @@ describe("writes", () => {
     const c = await mount();
     const pin = input(c.el, "PIN");
     await type(c.el, pin, "123");
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
     expect(c.callService).not.toHaveBeenCalled();
-    expect(qa(c.el, '[role="tab"]')[0].getAttribute("aria-selected")).toBe("true");
+    expect(slotTabs(c.el)[0].getAttribute("aria-selected")).toBe("true");
     expect(input(c.el, "PIN").value).toBe("123");
     const err = q(c.el, ".err")!;
     expect(err.textContent).toBeTruthy();
@@ -459,28 +496,28 @@ describe("writes", () => {
     // Escape still discards, after which switching works.
     input(c.el, "PIN").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await settle(c.el);
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
-    expect(qa(c.el, '[role="tab"]')[1].getAttribute("aria-selected")).toBe("true");
+    expect(slotTabs(c.el)[1].getAttribute("aria-selected")).toBe("true");
     expect(c.callService).not.toHaveBeenCalled();
   });
 
   it("keeps focus on the current tab when an arrow-key switch is refused", async () => {
     const c = await mount();
     await type(c.el, input(c.el, "PIN"), "123");
-    const tab = qa(c.el, '[role="tab"]')[0];
+    const tab = slotTabs(c.el)[0];
     tab.focus();
     tab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     await settle(c.el);
-    expect(qa(c.el, '[role="tab"]')[0].getAttribute("aria-selected")).toBe("true");
-    expect(c.el.shadowRoot!.activeElement).toBe(qa(c.el, '[role="tab"]')[0]);
+    expect(slotTabs(c.el)[0].getAttribute("aria-selected")).toBe("true");
+    expect(c.el.shadowRoot!.activeElement).toBe(slotTabs(c.el)[0]);
   });
 
   it("alerts with the slot number, not the value, when a save started by switching fails", async () => {
     const callService = vi.fn().mockRejectedValue(new Error(`bad pin ${FAKE_PIN}`));
     const c = await mount({ callService });
     await type(c.el, input(c.el, "PIN"), "7391");
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
     const alert = q(c.el, ".alert")!;
     expect(alert.textContent).toContain("slot 1");
@@ -488,7 +525,7 @@ describe("writes", () => {
     expect(alert.textContent).not.toContain(FAKE_PIN);
     // The new slot's fields were not touched, and returning clears the alert.
     expect(input(c.el, "PIN").value).toBe("");
-    qa(c.el, '[role="tab"]')[0].click();
+    slotTabs(c.el)[0].click();
     await settle(c.el);
     expect(q(c.el, ".alert")).toBeNull();
   });
@@ -500,7 +537,7 @@ describe("writes", () => {
     const pin = input(c.el, "PIN");
     await type(c.el, pin, "7391");
     await blur(c.el, pin);
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
     expect(callService).toHaveBeenCalledTimes(1);
     reject(new Error(`bad pin ${FAKE_PIN}`));
@@ -526,9 +563,9 @@ describe("writes", () => {
     const callService = vi.fn(() => new Promise<void>((_, r) => (reject = r)));
     const c = await mount({ callService });
     await type(c.el, input(c.el, "PIN"), "7391");
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
-    qa(c.el, '[role="tab"]')[0].click();
+    slotTabs(c.el)[0].click();
     await settle(c.el);
     reject(new Error("nope"));
     await settle(c.el);
@@ -620,9 +657,9 @@ describe("PIN masking", () => {
     const c = await mount();
     q<HTMLButtonElement>(c.el, 'button[aria-label="Show PIN"]')!.click();
     await settle(c.el);
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
-    qa(c.el, '[role="tab"]')[0].click();
+    slotTabs(c.el)[0].click();
     await settle(c.el);
     expect(input(c.el, "PIN").type).toBe("password");
   });
@@ -670,7 +707,7 @@ describe("limits", () => {
     const c = await mount();
     qa(c.el, ".panel button.tab").length;
     // slot 2: weekly off -> no day list
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
     expect(q(c.el, '[aria-label="Weekly schedule"][role="list"]')).toBeNull();
     expect(c.el.shadowRoot!.textContent).not.toContain("Uses remaining");
@@ -948,7 +985,7 @@ describe("child locks", () => {
       },
     });
     const c = await mount({ child: true });
-    expect(qa(c.el, '[role="tab"]')).toHaveLength(2);
+    expect(qa(c.el, '[role="tab"]')).toHaveLength(3);
     expect(created).toHaveLength(1);
     expect(q(c.el, ".fake-section")).toBeTruthy();
     expect(q(c.el, 'input[aria-label="Name"]')).toBeNull();
@@ -959,7 +996,7 @@ describe("child locks", () => {
     });
     await c.push({ "switch.s1_notif": { state: "on", attributes: {} } });
     expect(created[0].hass).toBe(c.hass);
-    qa(c.el, '[role="tab"]')[1].click();
+    slotTabs(c.el)[1].click();
     await settle(c.el);
     expect(created).toHaveLength(2);
     delete (window as unknown as Record<string, unknown>).loadCardHelpers;
@@ -975,5 +1012,651 @@ describe("without ha-icon", () => {
     const c = await mount();
     expect(q(c.el, "ha-icon")).toBeNull();
     expect(q(c.el, 'button[aria-label="Show PIN"] svg.eye')).toBeTruthy();
+  });
+});
+
+/* ------------------------------ Settings tab ------------------------------ */
+
+const LOCK_PROPS: Array<[string, string, string, Record<string, unknown>?]> = [
+  ["switch.autolock_enabled", "switch.auto_on", "on"],
+  ["number.autolock_min_day", "number.auto_day", "5", { min: 1, max: 1440 }],
+  ["number.autolock_min_night", "number.auto_night", "2", { min: 1, max: 1440 }],
+  ["switch.retry_lock", "switch.retry", "off"],
+  ["switch.lock_notifications", "switch.lock_notif", "on"],
+  ["switch.door_notifications", "switch.door_notif", "off"],
+  ["sensor.autolock_timer", "sensor.auto_timer", "unknown"],
+  ["button.reset_lock", "button.reset_all", "unknown"],
+];
+const BADGES = [
+  { type: "entity", entity: "lock.front", show_name: true, name: "Lock" },
+  { type: "entity", entity: "binary_sensor.front_door", show_name: true, name: "Door" },
+  { type: "entity", entity: "sensor.front_battery", show_name: true, name: "Battery" },
+  { type: "entity", entity: "text.lock_name", show_name: true, name: "Lock Name" },
+];
+const FORM_SCHEMA = [
+  { name: "lockname", type: "string", required: true, default: "Front Door" },
+  {
+    name: "lock_entity_id",
+    type: "select",
+    required: true,
+    default: "lock.front",
+    options: [
+      ["lock.front", "Front"],
+      ["lock.back", "Back"],
+    ],
+  },
+  { name: "slots", type: "integer", required: true, default: 2, valueMin: 1 },
+  {
+    name: "notify_script",
+    type: "select",
+    default: "script.notify_front",
+    options: [
+      ["(none)", "(none)"],
+      ["script.notify_front", "script.notify_front"],
+    ],
+  },
+  { name: "hide_pins", type: "boolean", default: false },
+];
+
+function flowApi(
+  opts: {
+    schema?: unknown[];
+    postResult?: unknown | (() => unknown);
+    startGate?: Promise<void>;
+  } = {},
+) {
+  return vi.fn(async (method: string, path: string) => {
+    if (method === "POST" && path === "config/config_entries/flow") {
+      if (opts.startGate) {
+        await opts.startGate;
+      }
+      return { type: "form", flow_id: "f1", data_schema: opts.schema ?? FORM_SCHEMA };
+    }
+    if (method === "POST") {
+      const r = opts.postResult ?? { type: "abort", reason: "reconfigure_successful" };
+      return typeof r === "function" ? (r as () => unknown)() : r;
+    }
+    return {};
+  });
+}
+const calls = (api: ReturnType<typeof vi.fn>, method: string) =>
+  api.mock.calls.filter((c) => c[0] === method);
+const settingsTab = (el: KeymasterLockCard) => q(el, "#tab-settings")!;
+async function openSettings(c: Ctx) {
+  settingsTab(c.el).click();
+  await settle(c.el);
+}
+const textOf = (el: KeymasterLockCard) => el.shadowRoot!.textContent!.replace(/\s+/g, " ");
+const button = (el: KeymasterLockCard, label: string) =>
+  qa<HTMLButtonElement>(el, "button").find((b) => b.textContent!.trim() === label);
+async function edit(c: Ctx, id: string, value: string) {
+  const inp = q<HTMLInputElement>(c.el, `#${id}`)!;
+  inp.value = value;
+  inp.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle(c.el);
+}
+
+describe("settings tab", () => {
+  it("is first, has the gear, and the card still opens on the first slot", async () => {
+    const api = flowApi();
+    const c = await mount({ callApi: api });
+    const tabs = qa(c.el, '[role="tab"]');
+    expect(tabs[0].id).toBe("tab-settings");
+    expect(tabs[0].textContent!.trim()).toBe("Settings");
+    expect(tabs[0].querySelector("svg.gear")).toBeTruthy();
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    expect(api).not.toHaveBeenCalled();
+    await openSettings(c);
+    expect(settingsTab(c.el).getAttribute("aria-selected")).toBe("true");
+    expect(q(c.el, '[role="tabpanel"]')!.getAttribute("aria-labelledby")).toBe("tab-settings");
+  });
+
+  it("shows status tiles for the entities that exist and leaves the rest out", async () => {
+    const states = {
+      ...baseStates(2),
+      "lock.front": { state: "locked", attributes: {} },
+      "sensor.front_battery": { state: "unavailable", attributes: {} },
+    };
+    const c = await mount({ states, badges: BADGES, lockProps: LOCK_PROPS, callApi: flowApi() });
+    await openSettings(c);
+    const tiles = qa(c.el, ".tile").map(
+      (t) => `${t.querySelector("dt")!.textContent} ${t.querySelector("dd")!.textContent}`,
+    );
+    expect(tiles).toContain("Lock Locked");
+    expect(tiles).toContain("Battery —");
+    expect(tiles).toContain("Connection Online");
+    expect(tiles).toContain("Auto lock timer Not running");
+    expect(tiles.some((t) => t.startsWith("Door"))).toBe(false); // no state for the door
+    expect(tiles.some((t) => t.startsWith("Parent lock"))).toBe(false);
+  });
+
+  it("shows the auto lock timer in the Home Assistant time zone", async () => {
+    const c = await mount({
+      lockProps: [["sensor.autolock_timer", "sensor.auto_timer", "2026-06-01T16:30:00+00:00"]],
+      tz: "America/Chicago",
+      callApi: flowApi(),
+    });
+    await openSettings(c);
+    expect(textOf(c.el)).toMatch(/Locks at .*11:30/);
+  });
+
+  it("edits auto lock minutes with the same validation and writes whole numbers", async () => {
+    const c = await mount({ lockProps: LOCK_PROPS, callApi: flowApi() });
+    await openSettings(c);
+    const day = input(c.el, "Daytime delay (minutes)");
+    await type(c.el, day, "0");
+    await blur(c.el, day);
+    expect(textOf(c.el)).toContain("Enter a number from 1 to 1440.");
+    expect(c.callService).not.toHaveBeenCalled();
+    await type(c.el, day, "15");
+    await blur(c.el, day);
+    expect(c.callService).toHaveBeenCalledWith("number", "set_value", {
+      entity_id: "number.auto_day",
+      value: 15,
+    });
+    // Turning auto lock off hides the dependent fields.
+    await c.push({ "switch.auto_on": { state: "off", attributes: {} } });
+    expect(q(c.el, 'input[aria-label="Daytime delay (minutes)"]')).toBeNull();
+    expect(button(c.el, "Retry if the door was open")).toBeUndefined();
+  });
+
+  it("toggles auto lock, retry lock and the notification switches", async () => {
+    const c = await mount({ lockProps: LOCK_PROPS, callApi: flowApi() });
+    await openSettings(c);
+    const sw = (label: string) =>
+      qa<HTMLButtonElement>(c.el, '[role="switch"]').find((b) => b.textContent!.trim() === label)!;
+    sw("Retry if the door was open").click();
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("switch", "turn_on", { entity_id: "switch.retry" });
+    sw("Door open and close").click();
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("switch", "turn_on", { entity_id: "switch.door_notif" });
+    expect(sw("Lock and unlock").getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("warns when the notification script does not exist, only once the config is known", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const api = flowApi({ startGate: gate });
+    const c = await mount({ lockProps: LOCK_PROPS, callApi: api });
+    await openSettings(c);
+    expect(textOf(c.el)).not.toContain("doesn't exist"); // not known yet: never guessed
+    release();
+    await settle(c.el);
+    expect(textOf(c.el)).toContain("script.notify_front doesn't exist");
+    expect(textOf(c.el)).toContain("Configuration");
+    await c.push({ "script.notify_front": { state: "off", attributes: {} } });
+    expect(textOf(c.el)).not.toContain("doesn't exist");
+  });
+
+  it("falls back to the lock-name script when none is chosen", async () => {
+    const schema = FORM_SCHEMA.map((f) =>
+      f.name === "notify_script" ? { ...f, default: "(none)" } : f,
+    );
+    const c = await mount({ lockProps: LOCK_PROPS, callApi: flowApi({ schema }) });
+    await openSettings(c);
+    expect(textOf(c.el)).toContain("No working notification script was found");
+  });
+
+  it("lists every slot without PINs and opens a slot from the table", async () => {
+    const c = await mount({ callApi: flowApi() });
+    await openSettings(c);
+    const rows = qa(c.el, ".slots tbody tr");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain("Nate");
+    expect(rows[0].textContent).toContain("Yes");
+    expect(rows[0].textContent).toContain("Synced");
+    expect(c.el.shadowRoot!.textContent).not.toContain(FAKE_PIN);
+    qa<HTMLButtonElement>(c.el, ".slot-link")[1].click();
+    await settle(c.el);
+    expect(slotTabs(c.el)[1].getAttribute("aria-selected")).toBe("true");
+    expect(q(c.el, '[role="tabpanel"]')!.getAttribute("aria-labelledby")).toBe("tab-2");
+  });
+
+  it("resets the lock only after the inline confirmation", async () => {
+    const c = await mount({ lockProps: LOCK_PROPS, callApi: flowApi() });
+    await openSettings(c);
+    button(c.el, "Reset lock")!.click();
+    await settle(c.el);
+    expect(c.callService).not.toHaveBeenCalled();
+    expect(textOf(c.el)).toContain(
+      "Reset Front Door? This clears every name, PIN and limit, and turns off auto lock and notifications.",
+    );
+    button(c.el, "Yes, reset")!.click();
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("button", "press", { entity_id: "button.reset_all" });
+  });
+
+  it("omits the reset button when the entity does not exist", async () => {
+    const c = await mount({ callApi: flowApi() });
+    await openSettings(c);
+    expect(button(c.el, "Reset lock")).toBeUndefined();
+  });
+});
+
+describe("settings tab: switching with drafts", () => {
+  it("sends a valid draft when leaving a slot for Settings and re-masks the PIN", async () => {
+    const c = await mount({ callApi: flowApi() });
+    await type(c.el, input(c.el, "Name"), "Bob");
+    q<HTMLButtonElement>(c.el, 'button[aria-label="Show PIN"]')!.click();
+    await settle(c.el);
+    await openSettings(c);
+    expect(c.callService).toHaveBeenCalledWith("text", "set_value", { entity_id: "text.s1_name", value: "Bob" });
+    slotTabs(c.el)[0].click();
+    await settle(c.el);
+    expect(input(c.el, "PIN").type).toBe("password");
+  });
+
+  it("stays on the slot with the error when the draft is invalid", async () => {
+    const api = flowApi();
+    const c = await mount({ callApi: api });
+    await type(c.el, input(c.el, "PIN"), "12");
+    await openSettings(c);
+    expect(slotTabs(c.el)[0].getAttribute("aria-selected")).toBe("true");
+    expect(settingsTab(c.el).getAttribute("aria-selected")).toBe("false");
+    expect(textOf(c.el)).toContain("at least 4");
+    expect(api).not.toHaveBeenCalled();
+  });
+
+  it("sends a valid auto lock draft when leaving Settings for a slot", async () => {
+    const c = await mount({ lockProps: LOCK_PROPS, callApi: flowApi() });
+    await openSettings(c);
+    await type(c.el, input(c.el, "Night delay (minutes)"), "9");
+    slotTabs(c.el)[0].click();
+    await settle(c.el);
+    expect(c.callService).toHaveBeenCalledWith("number", "set_value", {
+      entity_id: "number.auto_night",
+      value: 9,
+    });
+  });
+});
+
+describe("settings tab: configuration form", () => {
+  it("starts the flow lazily, once, with the entry id", async () => {
+    const api = flowApi();
+    const c = await mount({ callApi: api });
+    expect(api).not.toHaveBeenCalled();
+    await openSettings(c);
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(api).toHaveBeenCalledWith("POST", "config/config_entries/flow", {
+      handler: "keymaster",
+      entry_id: ENTRY,
+      show_advanced_options: false,
+    });
+    await c.push({ "switch.s1_notif": { state: "on", attributes: {} } });
+    expect(calls(api, "POST")).toHaveLength(1);
+    expect(textOf(c.el)).toContain("Lock name");
+    expect(textOf(c.el)).toContain("Saving reloads this lock");
+  });
+
+  it("makes no flow calls and hides Configuration for non-admins", async () => {
+    const api = flowApi();
+    const c = await mount({ callApi: api, admin: false, lockProps: LOCK_PROPS });
+    await openSettings(c);
+    expect(api).not.toHaveBeenCalled();
+    expect(q(c.el, ".cfg")).toBeNull();
+    expect(textOf(c.el)).not.toContain("Save configuration");
+    expect(textOf(c.el)).not.toContain("doesn't exist");
+  });
+
+  it("deletes the flow when leaving Settings, and discards a stale start reply", async () => {
+    const api = flowApi();
+    const c = await mount({ callApi: api });
+    await openSettings(c);
+    slotTabs(c.el)[0].click();
+    await settle(c.el);
+    expect(calls(api, "DELETE")).toEqual([["DELETE", "config/config_entries/flow/f1"]]);
+
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const api2 = flowApi({ startGate: gate });
+    const c2 = await mount({ callApi: api2 });
+    await openSettings(c2);
+    slotTabs(c2.el)[0].click(); // leave while the POST is still in flight
+    await settle(c2.el);
+    expect(calls(api2, "DELETE")).toHaveLength(0);
+    release();
+    await settle(c2.el);
+    expect(calls(api2, "DELETE")).toEqual([["DELETE", "config/config_entries/flow/f1"]]);
+    expect(q(c2.el, ".cfg")).toBeNull();
+  });
+
+  it("deletes the flow, and never submits, when the card is disconnected with edits", async () => {
+    const api = flowApi();
+    const c = await mount({ callApi: api });
+    await openSettings(c);
+    await edit(c, "cfg-slots", "5");
+    c.el.remove();
+    await settle(c.el);
+    expect(calls(api, "DELETE")).toHaveLength(1);
+    expect(calls(api, "POST")).toHaveLength(1); // only the start
+  });
+
+  it("deletes the flow when the card config changes", async () => {
+    const api = flowApi();
+    const c = await mount({ callApi: api });
+    await openSettings(c);
+    c.el.setConfig({ type: "custom:keymaster-lock-card", config_entry_id: ENTRY, title: "Other" });
+    await settle(c.el);
+    expect(calls(api, "DELETE")).toHaveLength(1);
+    expect(slotTabs(c.el)[0].getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("disables Save until something changed and shows Not saved yet", async () => {
+    const c = await mount({ callApi: flowApi() });
+    await openSettings(c);
+    const save = () => button(c.el, "Save configuration")! as HTMLButtonElement;
+    expect(save().disabled).toBe(true);
+    await edit(c, "cfg-lockname", "Front Gate");
+    expect(save().disabled).toBe(false);
+    expect(textOf(c.el)).toContain("Not saved yet");
+  });
+
+  it("submits every field with the right type and reloads the lock afterwards", async () => {
+    reloadTiming.delaysMs = [0, 0];
+    const api = flowApi();
+    const c = await mount({ callApi: api, slots: 2 });
+    const events: CustomEvent[] = [];
+    c.el.addEventListener(CONFIG_CHANGED_EVENT, (e) => events.push(e as CustomEvent));
+    await openSettings(c);
+    await edit(c, "cfg-slots", "3");
+    qa<HTMLButtonElement>(c.el, '.cfg [role="switch"]')[0].click(); // hide_pins
+    await settle(c.el);
+    const before = c.callWS.mock.calls.length;
+    button(c.el, "Save configuration")!.click();
+    await settle(c.el);
+    const post = calls(api, "POST").find((x) => x[1] === "config/config_entries/flow/f1")!;
+    expect(post[2]).toEqual({
+      lockname: "Front Door",
+      lock_entity_id: "lock.front",
+      slots: 3,
+      notify_script: "script.notify_front",
+      hide_pins: true,
+    });
+    expect(typeof (post[2] as Record<string, unknown>).slots).toBe("number");
+    expect(events).toHaveLength(1);
+    expect(events[0].detail).toEqual({ config_entry_id: ENTRY });
+    expect(events[0].bubbles && events[0].composed).toBe(true);
+    // Reloaded metadata and registry by entry id, and stayed on Settings.
+    const reloaded = c.callWS.mock.calls.slice(before).map((x) => x[0]);
+    expect(reloaded).toContainEqual({ type: "keymaster/get_view_metadata", config_entry_id: ENTRY });
+    expect(settingsTab(c.el).getAttribute("aria-selected")).toBe("true");
+    expect(textOf(c.el)).toContain("Saved");
+  });
+
+  it("clamps the selected slot when slots shrink after a save", async () => {
+    reloadTiming.delaysMs = [0];
+    const api = flowApi();
+    const c = await mount({ callApi: api, slots: 3, registry: makeRegistry({ slots: 3 }), states: baseStates(3) });
+    slotTabs(c.el)[2].click();
+    await settle(c.el);
+    await openSettings(c);
+    // The reload now reports one slot only.
+    const shrunk = makeRegistry({ slots: 1 });
+    c.callWS.mockImplementation(async (msg: { type: string }) => {
+      if (msg.type === "keymaster/get_view_metadata") {
+        return { title: "Front Door", badges: [], config_entry_id: ENTRY, slot_start: 1, slot_count: 1 };
+      }
+      return shrunk;
+    });
+    await edit(c, "cfg-slots", "1");
+    button(c.el, "Save configuration")!.click();
+    await settle(c.el);
+    expect(slotTabs(c.el)).toHaveLength(1);
+    expect(settingsTab(c.el).getAttribute("aria-selected")).toBe("true");
+    slotTabs(c.el)[0].click();
+    await settle(c.el);
+    expect(input(c.el, "Name")).toBeTruthy();
+  });
+
+  it("blocks saving a select whose saved value is no longer an option", async () => {
+    const api = flowApi();
+    const schema = FORM_SCHEMA.map((f) =>
+      f.name === "lock_entity_id" ? { ...f, default: "lock.gone" } : f,
+    );
+    const c = await mount({ callApi: flowApi({ schema }) });
+    await openSettings(c);
+    const sel = q<HTMLSelectElement>(c.el, "#cfg-lock_entity_id")!;
+    expect(sel.textContent).toContain("lock.gone (not available)");
+    expect(textOf(c.el)).toContain("isn't available any more");
+    await edit(c, "cfg-lockname", "Renamed");
+    button(c.el, "Save configuration")!.click();
+    await settle(c.el);
+    const posts = calls(api, "POST");
+    expect(posts).toHaveLength(0);
+  });
+
+  it("shows the server's field errors and keeps what was typed", async () => {
+    const api = flowApi({
+      postResult: {
+        type: "form",
+        flow_id: "f1",
+        data_schema: FORM_SCHEMA,
+        errors: { lockname: "same_name" },
+      },
+    });
+    const c = await mount({ callApi: api });
+    await openSettings(c);
+    await edit(c, "cfg-lockname", "Back Door");
+    button(c.el, "Save configuration")!.click();
+    await settle(c.el);
+    expect(textOf(c.el)).toContain("That name is already used by another lock.");
+    expect(q<HTMLInputElement>(c.el, "#cfg-lockname")!.value).toBe("Back Door");
+    expect(textOf(c.el)).not.toContain("Saved");
+  });
+
+  it("treats an unexpected result as a failure and deletes the flow", async () => {
+    const api = flowApi({ postResult: { type: "create_entry" } });
+    const c = await mount({ callApi: api });
+    await openSettings(c);
+    await edit(c, "cfg-lockname", "X");
+    button(c.el, "Save configuration")!.click();
+    await settle(c.el);
+    expect(textOf(c.el)).toContain("Couldn't save the configuration");
+  });
+
+  it("shows a load error with Retry and a link, while the rest still works", async () => {
+    const api = vi.fn().mockRejectedValueOnce(new Error("boom")).mockImplementation(flowApi());
+    const c = await mount({ callApi: api, lockProps: LOCK_PROPS });
+    await openSettings(c);
+    expect(textOf(c.el)).toContain("Couldn't load the configuration");
+    expect(q<HTMLAnchorElement>(c.el, '.cfg a[href="/config/integrations/integration/keymaster"]')).toBeTruthy();
+    expect(input(c.el, "Daytime delay (minutes)")).toBeTruthy();
+    button(c.el, "Retry")!.click();
+    await settle(c.el);
+    expect(textOf(c.el)).toContain("Lock name");
+  });
+
+  it("asks before leaving with unsaved configuration: Stay, Discard, Save", async () => {
+    reloadTiming.delaysMs = [0];
+    const api = flowApi();
+    const c = await mount({ callApi: api });
+    await openSettings(c);
+    await edit(c, "cfg-lockname", "Changed");
+    slotTabs(c.el)[0].click();
+    await settle(c.el);
+    expect(q(c.el, ".leave")).toBeTruthy();
+    expect(settingsTab(c.el).getAttribute("aria-selected")).toBe("true");
+    button(c.el, "Stay")!.click();
+    await settle(c.el);
+    expect(q(c.el, ".leave")).toBeNull();
+    expect(q<HTMLInputElement>(c.el, "#cfg-lockname")!.value).toBe("Changed");
+
+    slotTabs(c.el)[0].click();
+    await settle(c.el);
+    button(c.el, "Discard")!.click();
+    await settle(c.el);
+    expect(slotTabs(c.el)[0].getAttribute("aria-selected")).toBe("true");
+    expect(calls(api, "DELETE")).toHaveLength(1);
+    expect(calls(api, "POST")).toHaveLength(1); // nothing was submitted
+
+    await openSettings(c);
+    await edit(c, "cfg-lockname", "Saved name");
+    slotTabs(c.el)[0].click();
+    await settle(c.el);
+    qa<HTMLButtonElement>(c.el, ".leave button").find((b) => b.textContent!.trim() === "Save")!.click();
+    await settle(c.el);
+    const submitted = calls(api, "POST").filter((x) => x[1].endsWith("/f1")).pop()!;
+    expect((submitted[2] as Record<string, unknown>).lockname).toBe("Saved name");
+    expect(slotTabs(c.el)[0].getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("works for child locks without loading a backend section for Settings", async () => {
+    (window as unknown as Record<string, unknown>).loadCardHelpers = async () => ({
+      createCardElement: () => document.createElement("div"),
+    });
+    const c = await mount({ child: true, callApi: flowApi() });
+    const before = c.callWS.mock.calls.filter((x) => x[0].type === "keymaster/get_section_config").length;
+    await openSettings(c);
+    const after = c.callWS.mock.calls.filter((x) => x[0].type === "keymaster/get_section_config").length;
+    expect(after).toBe(before);
+    expect(textOf(c.el)).toContain("All code slots");
+    delete (window as unknown as Record<string, unknown>).loadCardHelpers;
+  });
+
+  it("opens on Settings when the lock has no code slots", async () => {
+    const c = await mount({ slots: 0, registry: makeRegistry({ slots: 0 }), callApi: flowApi() });
+    expect(qa(c.el, '[role="tab"]')).toHaveLength(1);
+    expect(settingsTab(c.el).getAttribute("aria-selected")).toBe("true");
+    expect(textOf(c.el)).toContain("This lock has no code slots.");
+  });
+});
+
+describe("settings tab: review regressions", () => {
+  it("keeps checking after the first ready reload and swaps in entities that appear later", async () => {
+    reloadTiming.delaysMs = [0, 0, 0];
+    const c = await mount({ callApi: flowApi(), lockProps: LOCK_PROPS });
+    await openSettings(c);
+    // A draft typed while the reload is running must survive it.
+    const day = input(c.el, "Daytime delay (minutes)");
+    await type(c.el, day, "9");
+    const early = makeRegistry({ slots: 2 });
+    const late = makeRegistry({ slots: 3 });
+    for (const r of [early, late]) {
+      for (const [prop, id] of LOCK_PROPS) {
+        r.push({
+          entity_id: id,
+          platform: "keymaster",
+          config_entry_id: ENTRY,
+          unique_id: uniqueIdFor(ENTRY, prop),
+          disabled_by: null,
+        });
+      }
+    }
+    let registryCalls = 0;
+    c.callWS.mockImplementation(async (msg: { type: string }) => {
+      if (msg.type === "keymaster/get_view_metadata") {
+        const n = registryCalls < 1 ? 2 : 3;
+        return { title: "Front Door", badges: [], config_entry_id: ENTRY, slot_start: 1, slot_count: n };
+      }
+      registryCalls++;
+      return registryCalls < 2 ? early : late;
+    });
+    await edit(c, "cfg-lockname", "Renamed");
+    button(c.el, "Save configuration")!.click();
+    await settle(c.el);
+    expect(slotTabs(c.el)).toHaveLength(3);
+    expect(input(c.el, "Daytime delay (minutes)").value).toBe("9");
+  });
+
+  it("stops refreshing when the card is disconnected", async () => {
+    reloadTiming.delaysMs = [5, 5];
+    const c = await mount({ callApi: flowApi() });
+    await openSettings(c);
+    await edit(c, "cfg-lockname", "Renamed");
+    const before = c.callWS.mock.calls.length;
+    button(c.el, "Save configuration")!.click();
+    await settle(c.el);
+    c.el.remove();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(c.callWS.mock.calls.length - before).toBeLessThanOrEqual(2);
+  });
+
+  it("shows a blank, not 0, for an unknown minutes state and does not write on focus and blur", async () => {
+    const props: typeof LOCK_PROPS = LOCK_PROPS.map((p) =>
+      p[1] === "number.auto_day" ? [p[0], p[1], "unknown", { min: 1, max: 720 }] : p,
+    );
+    const c = await mount({ lockProps: props, callApi: flowApi() });
+    await openSettings(c);
+    const day = input(c.el, "Daytime delay (minutes)");
+    expect(day.value).toBe("");
+    expect(textOf(c.el)).toContain("Whole minutes, 1 to 720.");
+    day.focus();
+    await blur(c.el, day);
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("shows a stored 0 as 0 and still does not write on focus and blur", async () => {
+    const props: typeof LOCK_PROPS = LOCK_PROPS.map((p) =>
+      p[1] === "number.auto_day" ? [p[0], p[1], "0", { min: 1, max: 1440 }] : p,
+    );
+    const c = await mount({ lockProps: props, callApi: flowApi() });
+    await openSettings(c);
+    const day = input(c.el, "Daytime delay (minutes)");
+    expect(day.value).toBe("0");
+    await blur(c.el, day);
+    expect(c.callService).not.toHaveBeenCalled();
+  });
+
+  it("uses the 'no working script' text for (none) and names a chosen script that is missing", async () => {
+    const none = FORM_SCHEMA.map((f) => (f.name === "notify_script" ? { ...f, default: "(none)" } : f));
+    const a = await mount({ lockProps: LOCK_PROPS, callApi: flowApi({ schema: none }) });
+    await openSettings(a);
+    expect(textOf(a.el)).toContain(
+      "No working notification script was found, so nothing will be sent. Choose one under Configuration.",
+    );
+    const b = await mount({ lockProps: LOCK_PROPS, callApi: flowApi() });
+    await openSettings(b);
+    expect(textOf(b.el)).toContain("script.notify_front doesn't exist");
+  });
+
+  it("renders a form change that is batched with an unrelated hass update", async () => {
+    const c = await mount({ callApi: flowApi() });
+    await openSettings(c);
+    const flow = (c.el as unknown as { _flow: { setValue(n: string, v: unknown): void } })._flow;
+    c.el.hass = { ...c.el.hass! } as HomeAssistant; // hass changes, nothing the card shows
+    flow.setValue("slots", "7");
+    await settle(c.el);
+    expect(q<HTMLInputElement>(c.el, "#cfg-slots")!.value).toBe("7");
+    expect(textOf(c.el)).toContain("Not saved yet");
+  });
+
+  it("does not steal focus from the leave prompt when an arrow key switch is refused", async () => {
+    const c = await mount({ callApi: flowApi() });
+    await openSettings(c);
+    await edit(c, "cfg-lockname", "Changed");
+    const tab = settingsTab(c.el);
+    tab.focus();
+    tab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    await settle(c.el);
+    expect(q(c.el, ".leave")).toBeTruthy();
+    const active = c.el.shadowRoot!.activeElement;
+    expect(active?.closest(".leave")).toBeTruthy();
+  });
+
+  it("requestLeave: true when clean, prompts when dirty, Stay and failed save refuse, Discard allows", async () => {
+    const c = await mount({ callApi: flowApi() });
+    expect(await c.el.requestLeave()).toBe(true); // on a slot
+    await openSettings(c);
+    expect(await c.el.requestLeave()).toBe(true); // nothing edited
+    await edit(c, "cfg-lockname", "Changed");
+    let p = c.el.requestLeave();
+    await settle(c.el);
+    expect(q(c.el, ".leave")).toBeTruthy();
+    button(c.el, "Stay")!.click();
+    expect(await p).toBe(false);
+    p = c.el.requestLeave();
+    await settle(c.el);
+    button(c.el, "Discard")!.click();
+    expect(await p).toBe(true);
+
+    const bad = await mount({ callApi: flowApi({ postResult: { type: "create_entry" } }) });
+    await openSettings(bad);
+    await edit(bad, "cfg-lockname", "Changed");
+    p = bad.el.requestLeave();
+    await settle(bad.el);
+    qa<HTMLButtonElement>(bad.el, ".leave button").find((b) => b.textContent!.trim() === "Save")!.click();
+    expect(await p).toBe(false);
+    expect(q(bad.el, ".leave")).toBeNull();
   });
 });

@@ -21,6 +21,12 @@ export interface HomeAssistant {
   locale?: { language?: string };
   callService(domain: string, service: string, data?: object): Promise<void>;
   callWS<T>(msg: MessageBase): Promise<T>;
+  /** Home Assistant's REST helper (used for config flows). Paths have no leading "/api/". */
+  callApi<T>(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    parameters?: Record<string, unknown>,
+  ): Promise<T>;
 }
 
 /** Visibility condition for a view */
